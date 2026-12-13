@@ -1,0 +1,5 @@
+{
+  "$schema": "https://railway.com/railway.json",
+  "build": { "builder": "RAILPACK" },
+  "deploy": { "startCommand": "python -u bot.py", "restartPolicyType": "ON_FAILURE" }
+}
