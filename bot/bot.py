@@ -984,11 +984,13 @@ EVENT_TZ = ZoneInfo("Europe/Paris")
 # start / end : (heure, minute)
 EVENTS = [
     {"name": "Boss",      "days": None, "start": (1, 0),   "end": (1, 30)},
-    {"name": "Boss farm", "days": None, "start": (18, 0),  "end": (18, 30)},
-    {"name": "Boss farm", "days": None, "start": (20, 30), "end": (20, 45)},
+    {"name": "Boss",      "days": None, "start": (18, 0),  "end": (18, 30)},
+    {"name": "Farm",      "days": None, "start": (20, 30), "end": (20, 45)},
     {"name": "Totem",     "days": [2],  "start": (21, 0),  "end": (22, 0)},    # mercredi
-    {"name": "Totem",     "days": [5],  "start": (21, 30), "end": (22, 0)},    # samedi
+    {"name": "KOTH",      "days": [5],  "start": (21, 30), "end": (22, 0)},    # samedi
 ]
+
+EVENT_REMINDER_MIN = 5  # rappel envoyé X minutes avant le début
 
 event_sent_keys = set()
 
@@ -1054,7 +1056,8 @@ async def event_ping_loop():
             sh, sm = ev["start"]
             eh, em = ev["end"]
             start = now.replace(hour=sh, minute=sm, second=0, microsecond=0)
-            if not (0 <= (now - start).total_seconds() < 60):
+            remind_at = start - datetime.timedelta(minutes=EVENT_REMINDER_MIN)
+            if not (0 <= (now - remind_at).total_seconds() < 60):
                 continue
 
             key = f"{gid}-{now.date().isoformat()}-{ev['name']}-{sh:02d}{sm:02d}"
@@ -1066,7 +1069,7 @@ async def event_ping_loop():
             label = f"{sh:02d}h{sm:02d} → {eh:02d}h{em:02d}"
             try:
                 msg = await channel.send(
-                    f"{role.mention} 🔔 **{ev['name']}** commence maintenant ! ({label})",
+                    f"{role.mention} 🔔 **{ev['name']}** commence dans **{EVENT_REMINDER_MIN} min** ! ({label})",
                     allowed_mentions=discord.AllowedMentions(roles=[role])
                 )
             except discord.HTTPException as e:
