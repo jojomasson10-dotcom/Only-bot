@@ -7,6 +7,9 @@ import datetime
 import asyncio
 import threading
 import time
+import signal
+import sys
+import shutil
 from zoneinfo import ZoneInfo
 
 import requests
@@ -23,17 +26,47 @@ intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 tree = bot.tree
 
-CONFIG_FILE = "config.json"
+# Dossier de données : sur Railway, mets DATA_DIR=/data et monte un Volume sur /data
+# (sinon config.json et stats.json sont effacés à chaque redéploiement).
+DATA_DIR = os.environ.get("DATA_DIR", ".")
+os.makedirs(DATA_DIR, exist_ok=True)
+CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
+STATS_FILE = os.path.join(DATA_DIR, "stats.json")
+
+# Migration : si une ancienne config existe à côté du script, on la reprend
+if DATA_DIR != "." and not os.path.exists(CONFIG_FILE) and os.path.exists("config.json"):
+    shutil.copy("config.json", CONFIG_FILE)
+
+
+def _read_json(path, default):
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        print(f"[Data] Fichier illisible {path} : {e} (copie gardée en .corrupt)")
+        try:
+            os.replace(path, path + ".corrupt")
+        except OSError:
+            pass
+        return default
+
+
+def _write_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=4, ensure_ascii=False)
+    os.replace(tmp, path)  # écriture atomique : jamais de fichier à moitié écrit
+
 
 def load_config():
-    if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, "r") as f:
-            return json.load(f)
-    return {}
+    return _read_json(CONFIG_FILE, {})
+
 
 def save_config(data):
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(data, f, indent=4)
+    _write_json(CONFIG_FILE, data)
+
 
 def get_guild_config(guild_id: str) -> dict:
     return load_config().get(guild_id, {})
@@ -111,12 +144,22 @@ def _myzo_web_bridge_loop():
 async def on_ready():
     bot.add_view(TicketButton())
     bot.add_view(CloseTicketButton())
+    bot.add_view(EventParticipateView())
     await tree.sync()
     print(f"✅ Bot connecté en tant que {bot.user}")
     print(f"📡 Serveurs : {len(bot.guilds)}")
     threading.Thread(target=_myzo_web_bridge_loop, daemon=True).start()
     if not event_ping_loop.is_running():
         event_ping_loop.start()
+    if not stats_save_loop.is_running():
+        stats_save_loop.start()
+    if not voice_tick_loop.is_running():
+        voice_tick_loop.start()
+    _seed_voice_sessions()
+    if not os.environ.get("DATA_DIR"):
+        print("⚠️ DATA_DIR non défini : config et stats seront PERDUES à chaque redéploiement (voir Volume Railway).")
+    else:
+        print(f"💾 Données sauvegardées dans {DATA_DIR}")
 
 
 # ══════════════════════════════════════════
@@ -976,6 +1019,264 @@ async def backup_list(interaction: discord.Interaction):
 
 
 # ══════════════════════════════════════════
+#         STATS MEMBRES (messages, commandes, vocal, events)
+# ══════════════════════════════════════════
+# stats = {guild_id: {user_id: {"messages", "commands", "voice" (secondes), "events", "events_by": {nom: n}}}}
+stats = _read_json(STATS_FILE, {})
+stats_dirty = False
+voice_since = {}  # (guild_id, user_id) -> timestamp d'entrée en vocal
+
+
+def mark_dirty():
+    global stats_dirty
+    stats_dirty = True
+
+
+def save_stats():
+    _write_json(STATS_FILE, stats)
+
+
+def _user_stats(gid: str, uid: str) -> dict:
+    u = stats.setdefault(gid, {}).setdefault(uid, {})
+    u.setdefault("messages", 0)
+    u.setdefault("commands", 0)
+    u.setdefault("voice", 0)
+    u.setdefault("events", 0)
+    u.setdefault("events_by", {})
+    return u
+
+
+def _flush_voice(key, now: float):
+    """Ajoute le temps écoulé de cette session vocale aux stats et repart de 'now'."""
+    since = voice_since.get(key)
+    if since is None:
+        return
+    gid, uid = key
+    _user_stats(gid, uid)["voice"] += max(0, now - since)
+    voice_since[key] = now
+    mark_dirty()
+
+
+def _seed_voice_sessions():
+    """Au démarrage : prend en compte les gens déjà en vocal."""
+    now = time.time()
+    for guild in bot.guilds:
+        for vc in guild.voice_channels:
+            if vc == guild.afk_channel:
+                continue
+            for m in vc.members:
+                if not m.bot:
+                    voice_since.setdefault((str(guild.id), str(m.id)), now)
+
+
+def _stat_value(gid: str, uid: str, key: str) -> float:
+    base = stats.get(gid, {}).get(uid, {}).get(key, 0)
+    if key == "voice" and (gid, uid) in voice_since:
+        base += max(0, time.time() - voice_since[(gid, uid)])
+    return base
+
+
+def _leaderboard(gid: str, key: str):
+    uids = set(stats.get(gid, {}).keys())
+    if key == "voice":
+        uids |= {u for (g, u) in voice_since if g == gid}
+    rows = [(uid, _stat_value(gid, uid, key)) for uid in uids]
+    rows = [r for r in rows if r[1] > 0]
+    rows.sort(key=lambda r: r[1], reverse=True)
+    return rows
+
+
+def _rank_of(gid: str, uid: str, key: str):
+    for i, (u, _) in enumerate(_leaderboard(gid, key), start=1):
+        if u == uid:
+            return i
+    return None
+
+
+def fmt_duration(seconds: float) -> str:
+    seconds = int(seconds)
+    d, r = divmod(seconds, 86400)
+    h, r = divmod(r, 3600)
+    m, _ = divmod(r, 60)
+    parts = []
+    if d:
+        parts.append(f"{d}j")
+    if h or d:
+        parts.append(f"{h}h")
+    parts.append(f"{m}min")
+    return " ".join(parts)
+
+
+def fmt_num(n) -> str:
+    return f"{int(n):,}".replace(",", " ")
+
+
+@bot.listen("on_message")
+async def stats_on_message(message: discord.Message):
+    if message.guild is None or message.author.bot:
+        return
+    _user_stats(str(message.guild.id), str(message.author.id))["messages"] += 1
+    mark_dirty()
+
+
+@bot.listen("on_app_command_completion")
+async def stats_on_slash(interaction: discord.Interaction, command):
+    if interaction.guild is None or interaction.user.bot:
+        return
+    _user_stats(str(interaction.guild.id), str(interaction.user.id))["commands"] += 1
+    mark_dirty()
+
+
+@bot.listen("on_command_completion")
+async def stats_on_prefix(ctx: commands.Context):
+    if ctx.guild is None or ctx.author.bot:
+        return
+    _user_stats(str(ctx.guild.id), str(ctx.author.id))["commands"] += 1
+    mark_dirty()
+
+
+@bot.listen("on_voice_state_update")
+async def stats_on_voice(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+    if member.bot:
+        return
+    key = (str(member.guild.id), str(member.id))
+    now = time.time()
+    if key in voice_since:
+        _flush_voice(key, now)
+        if after.channel is None or after.channel == member.guild.afk_channel:
+            voice_since.pop(key, None)
+    if after.channel is not None and after.channel != member.guild.afk_channel:
+        voice_since.setdefault(key, now)
+
+
+@tasks.loop(seconds=30)
+async def stats_save_loop():
+    global stats_dirty
+    if stats_dirty:
+        stats_dirty = False
+        save_stats()
+
+
+@tasks.loop(seconds=60)
+async def voice_tick_loop():
+    now = time.time()
+    for key in list(voice_since):
+        _flush_voice(key, now)
+
+
+@stats_save_loop.before_loop
+@voice_tick_loop.before_loop
+async def _before_stats_loops():
+    await bot.wait_until_ready()
+
+
+# ══════════════════════════════════════════
+#         BOUTON "JE PARTICIPE" (sous les pings d'events)
+# ══════════════════════════════════════════
+class EventParticipateView(discord.ui.View):
+    def __init__(self, count: int = 0):
+        super().__init__(timeout=None)
+        self.participate.label = f"Je participe ({count})" if count else "Je participe"
+
+    @discord.ui.button(label="Je participe", emoji="✅", style=discord.ButtonStyle.success, custom_id="event_participate")
+    async def participate(self, interaction: discord.Interaction, button: discord.ui.Button):
+        gid, uid, mid = str(interaction.guild.id), str(interaction.user.id), interaction.message.id
+        config = load_config()
+        entry = next((p for p in config.get(gid, {}).get("event_pending", []) if p["message_id"] == mid), None)
+        if entry is None:
+            await interaction.response.send_message("⏱️ Cet event est déjà terminé.", ephemeral=True)
+            return
+
+        parts = entry.setdefault("participants", [])
+        st = _user_stats(gid, uid)
+        by = st["events_by"]
+        if uid in parts:  # 2e clic = on annule
+            parts.remove(uid)
+            st["events"] = max(0, st["events"] - 1)
+            by[entry["name"]] = max(0, by.get(entry["name"], 0) - 1)
+            if by[entry["name"]] == 0:
+                by.pop(entry["name"], None)
+            msg = f"❌ Participation retirée pour **{entry['name']}**."
+        else:
+            parts.append(uid)
+            st["events"] += 1
+            by[entry["name"]] = by.get(entry["name"], 0) + 1
+            msg = f"✅ Participation enregistrée pour **{entry['name']}** !"
+        save_config(config)
+        mark_dirty()
+
+        await interaction.response.edit_message(view=EventParticipateView(len(parts)))
+        await interaction.followup.send(msg, ephemeral=True)
+
+
+# ══════════════════════════════════════════
+#         /infos-member et /classement
+# ══════════════════════════════════════════
+@tree.command(name="infos-member", description="Affiche les stats d'un membre (messages, commandes, vocal, events)")
+@app_commands.describe(membre="Le membre à consulter (toi par défaut)")
+async def infos_member(interaction: discord.Interaction, membre: discord.Member = None):
+    membre = membre or interaction.user
+    gid, uid = str(interaction.guild.id), str(membre.id)
+    st = _user_stats(gid, uid)
+
+    def rank(key):
+        r = _rank_of(gid, uid, key)
+        return f" · #{r}" if r else ""
+
+    embed = discord.Embed(title=f"📊 Stats de {membre.display_name}", color=discord.Color.blurple())
+    embed.set_thumbnail(url=membre.display_avatar.url)
+    embed.add_field(name="💬 Messages", value=f"**{fmt_num(st['messages'])}**{rank('messages')}", inline=True)
+    embed.add_field(name="⚡ Commandes", value=f"**{fmt_num(st['commands'])}**{rank('commands')}", inline=True)
+    embed.add_field(name="🎙️ Temps en vocal", value=f"**{fmt_duration(_stat_value(gid, uid, 'voice'))}**{rank('voice')}", inline=True)
+    embed.add_field(name="🏆 Events participés", value=f"**{fmt_num(st['events'])}**{rank('events')}", inline=True)
+    if st["events_by"]:
+        detail = "\n".join(f"• {name} : **{n}**" for name, n in sorted(st["events_by"].items(), key=lambda x: -x[1]))
+        embed.add_field(name="📅 Détail des events", value=detail, inline=False)
+    embed.set_footer(text=f"Membre depuis le {membre.joined_at.strftime('%d/%m/%Y')}" if membre.joined_at else "")
+    await interaction.response.send_message(embed=embed)
+
+
+CLASSEMENT_CATEGORIES = {
+    "messages": ("💬 Messages", "messages", lambda v: f"{fmt_num(v)} msg"),
+    "vocal":    ("🎙️ Temps en vocal", "voice", lambda v: fmt_duration(v)),
+    "commandes": ("⚡ Commandes", "commands", lambda v: f"{fmt_num(v)} cmd"),
+    "events":   ("🏆 Events", "events", lambda v: f"{fmt_num(v)} event{'s' if v > 1 else ''}"),
+}
+
+
+@tree.command(name="classement", description="Affiche le classement du serveur (le meilleur en haut)")
+@app_commands.describe(categorie="Ce que tu veux classer")
+@app_commands.choices(categorie=[
+    app_commands.Choice(name="💬 Messages", value="messages"),
+    app_commands.Choice(name="🎙️ Temps en vocal", value="vocal"),
+    app_commands.Choice(name="⚡ Commandes", value="commandes"),
+    app_commands.Choice(name="🏆 Events", value="events"),
+])
+async def classement(interaction: discord.Interaction, categorie: str = "messages"):
+    titre, key, fmt = CLASSEMENT_CATEGORIES[categorie]
+    gid = str(interaction.guild.id)
+    rows = _leaderboard(gid, key)
+
+    embed = discord.Embed(title=f"🏆 Classement — {titre}", color=discord.Color.gold())
+    if not rows:
+        embed.description = "Personne n'a encore de stats ici, lance la machine ! 🚀"
+    else:
+        medals = ["🥇", "🥈", "🥉"]
+        lines = []
+        for i, (uid, value) in enumerate(rows[:10], start=1):
+            prefix = medals[i - 1] if i <= 3 else f"`{i}.`"
+            lines.append(f"{prefix} <@{uid}> — **{fmt(value)}**")
+        embed.description = "\n".join(lines)
+        me = str(interaction.user.id)
+        my_rank = next((i for i, (u, _) in enumerate(rows, start=1) if u == me), None)
+        if my_rank and my_rank > 10:
+            embed.set_footer(text=f"Ta position : #{my_rank} — {fmt(rows[my_rank - 1][1])}")
+        elif not my_rank:
+            embed.set_footer(text="Tu n'es pas encore classé.")
+    await interaction.response.send_message(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+
+# ══════════════════════════════════════════
 #         EVENT PING (agenda automatique)
 # ══════════════════════════════════════════
 EVENT_TZ = ZoneInfo("Europe/Paris")
@@ -1008,18 +1309,27 @@ def _remove_pending(guild_id: str, message_id: int):
     save_config(config)
 
 
+def _get_pending(guild_id: str, message_id: int):
+    for p in load_config().get(guild_id, {}).get("event_pending", []):
+        if p["message_id"] == message_id:
+            return p
+    return None
+
+
 async def _finish_event_ping(guild: discord.Guild, guild_id: str, p: dict):
-    """Édite le message (au lieu de le supprimer) pour retirer le ping."""
+    """Édite le message (au lieu de le supprimer) : plus de ping, plus de bouton."""
     channel = guild.get_channel(p["channel_id"])
     if channel is None:
         _remove_pending(guild_id, p["message_id"])
         return
+    fresh = _get_pending(guild_id, p["message_id"]) or p
+    n = len(fresh.get("participants", []))
+    text = f"✅ **{p['name']}** terminé ({p['label']})"
+    if n:
+        text += f" · 👥 {n} participant{'s' if n > 1 else ''}"
     try:
         msg = await channel.fetch_message(p["message_id"])
-        await msg.edit(
-            content=f"✅ **{p['name']}** terminé ({p['label']})",
-            allowed_mentions=discord.AllowedMentions.none()
-        )
+        await msg.edit(content=text, view=None, allowed_mentions=discord.AllowedMentions.none())
     except (discord.NotFound, discord.Forbidden):
         pass  # message supprimé ou inaccessible : on abandonne
     except discord.HTTPException:
@@ -1069,7 +1379,9 @@ async def event_ping_loop():
             label = f"{sh:02d}h{sm:02d} → {eh:02d}h{em:02d}"
             try:
                 msg = await channel.send(
-                    f"{role.mention} 🔔 **{ev['name']}** commence dans **{EVENT_REMINDER_MIN} min** ! ({label})",
+                    f"{role.mention} 🔔 **{ev['name']}** commence dans **{EVENT_REMINDER_MIN} min** ! ({label})\n"
+                    f"*Clique sur le bouton pour confirmer ta participation.*",
+                    view=EventParticipateView(),
                     allowed_mentions=discord.AllowedMentions(roles=[role])
                 )
             except discord.HTTPException as e:
@@ -1078,7 +1390,7 @@ async def event_ping_loop():
             _add_pending(gid, {
                 "key": key, "name": ev["name"], "label": label,
                 "channel_id": channel.id, "message_id": msg.id,
-                "end_ts": end.timestamp(),
+                "end_ts": end.timestamp(), "participants": [],
             })
 
 
@@ -1123,4 +1435,14 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 # ══════════════════════════════════════════
 #              LANCEMENT
 # ══════════════════════════════════════════
+def _save_on_exit(*_):
+    now = time.time()
+    for key in list(voice_since):
+        _flush_voice(key, now)
+    save_stats()
+    sys.exit(0)
+
+
+signal.signal(signal.SIGTERM, _save_on_exit)
+
 bot.run(TOKEN)
