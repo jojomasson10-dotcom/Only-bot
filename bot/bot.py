@@ -10,8 +10,12 @@ import time
 import signal
 import sys
 import shutil
+import random
+import re
+import base64
 from zoneinfo import ZoneInfo
 
+import aiohttp
 import requests
 
 # ══════════════════════════════════════════
@@ -26,12 +30,38 @@ intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 tree = bot.tree
 
-# Dossier de données : sur Railway, mets DATA_DIR=/data et monte un Volume sur /data
-# (sinon config.json et stats.json sont effacés à chaque redéploiement).
-DATA_DIR = os.environ.get("DATA_DIR", ".")
+# Dossier de données. Sur Railway, il suffit d'attacher un Volume au service du bot :
+# Railway fournit alors RAILWAY_VOLUME_MOUNT_PATH tout seul et le bot écrit dedans.
+# Sans Volume, TOUT est effacé à chaque redéploiement (même si DATA_DIR est défini).
+def _choose_data_dir() -> str:
+    wanted = (os.environ.get("DATA_DIR") or "").strip()
+    volume = (os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") or "").strip()
+    if volume:
+        root = os.path.abspath(volume)
+        if wanted and (os.path.abspath(wanted) + os.sep).startswith(root.rstrip(os.sep) + os.sep):
+            return wanted
+        return volume
+    return wanted or "."
+
+
+DATA_DIR = _choose_data_dir()
 os.makedirs(DATA_DIR, exist_ok=True)
+
+
+def storage_status():
+    """(ok, message) : est-ce que les données survivent à un redéploiement ?"""
+    on_railway = any(k.startswith("RAILWAY_") for k in os.environ)
+    if os.environ.get("RAILWAY_VOLUME_MOUNT_PATH"):
+        return True, f"Volume Railway actif (`{DATA_DIR}`)"
+    if on_railway:
+        return False, "Aucun Volume Railway attaché : tout sera PERDU au prochain redéploiement"
+    return True, f"Dossier local (`{os.path.abspath(DATA_DIR)}`)"
+
+
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
 STATS_FILE = os.path.join(DATA_DIR, "stats.json")
+GIVEAWAYS_FILE = os.path.join(DATA_DIR, "giveaways.json")
+RANKUPS_FILE = os.path.join(DATA_DIR, "rankups.json")
 
 # Migration : si une ancienne config existe à côté du script, on la reprend
 if DATA_DIR != "." and not os.path.exists(CONFIG_FILE) and os.path.exists("config.json"):
@@ -77,6 +107,21 @@ def set_guild_value(guild_id: str, key: str, value):
         config[guild_id] = {}
     config[guild_id][key] = value
     save_config(config)
+
+def parse_couleur(couleur: str, defaut: discord.Color) -> discord.Color:
+    """Couleur hex (avec ou sans #). Si elle est vide ou invalide : couleur par défaut."""
+    texte = (couleur or "").strip().lstrip("#")
+    if re.fullmatch(r"[0-9a-fA-F]{6}", texte):
+        return discord.Color(int(texte, 16))
+    return defaut
+
+
+def url_valide(url: str) -> bool:
+    return bool(re.match(r"https?://\S+$", (url or "").strip()))
+
+
+URL_INVALIDE = "❌ Le lien de l'image est invalide, il doit commencer par `https://`."
+
 
 async def send_log(guild: discord.Guild, embed: discord.Embed):
     cfg = get_guild_config(str(guild.id))
@@ -145,6 +190,7 @@ async def on_ready():
     bot.add_view(TicketButton())
     bot.add_view(CloseTicketButton())
     bot.add_view(EventParticipateView())
+    bot.add_view(GiveawayView())
     await tree.sync()
     print(f"✅ Bot connecté en tant que {bot.user}")
     print(f"📡 Serveurs : {len(bot.guilds)}")
@@ -155,11 +201,15 @@ async def on_ready():
         stats_save_loop.start()
     if not voice_tick_loop.is_running():
         voice_tick_loop.start()
+    if not giveaway_loop.is_running():
+        giveaway_loop.start()
+    for guild in bot.guilds:  # rattrape les changements faits pendant que le bot était éteint
+        effectif_a_jour.discard(guild.id)
+    if not effectif_loop.is_running():
+        effectif_loop.start()
     _seed_voice_sessions()
-    if not os.environ.get("DATA_DIR"):
-        print("⚠️ DATA_DIR non défini : config et stats seront PERDUES à chaque redéploiement (voir Volume Railway).")
-    else:
-        print(f"💾 Données sauvegardées dans {DATA_DIR}")
+    ok, message = storage_status()
+    print(f"{'💾' if ok else '⚠️'} {message}")
 
 
 # ══════════════════════════════════════════
@@ -262,6 +312,8 @@ async def show_config(interaction: discord.Interaction):
         value=(f"{ev_role.mention} dans {fmt_channel(cfg.get('event_ping_channel'))}" if ev_role and cfg.get("event_ping_channel") else "❌ Non défini"),
         inline=True
     )
+    ok, message = storage_status()
+    embed.add_field(name="💾 Sauvegarde", value=f"{'✅' if ok else '⚠️'} {message}", inline=False)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
@@ -606,7 +658,7 @@ async def send_transcript_to_webhook(webhook_url: str, channel: discord.TextChan
 
 @bot.command(name="close")
 async def close_ticket_command(ctx):
-    """Commande +close : génère le transcript et ferme le ticket."""
+    """Commande !close : génère le transcript et ferme le ticket."""
     channel = ctx.channel
     guild = ctx.guild
     cfg = get_guild_config(str(guild.id))
@@ -639,7 +691,7 @@ async def close_ticket_command(ctx):
     # Log de fermeture
     log_embed = discord.Embed(
         title="🔒 Ticket fermé",
-        description=f"Le ticket **{channel.name}** a été fermé par {ctx.author.mention} via `+close`.",
+        description=f"Le ticket **{channel.name}** a été fermé par {ctx.author.mention} via `!close`.",
         color=discord.Color.red(),
         timestamp=datetime.datetime.utcnow()
     )
@@ -654,9 +706,9 @@ async def close_ticket_command(ctx):
 @bot.command(name="rename")
 @commands.has_permissions(manage_channels=True)
 async def rename_channel(ctx, *, nouveau_nom: str = None):
-    """Commande +rename <nom> : renomme le salon actuel."""
+    """Commande !rename <nom> : renomme le salon actuel."""
     if not nouveau_nom:
-        await ctx.send("❌ Indique un nom : `+rename <nouveau nom>`", delete_after=5)
+        await ctx.send("❌ Indique un nom : `!rename <nouveau nom>`", delete_after=5)
         return
 
     # Nettoyage du nom (Discord : minuscules, tirets, pas d'espaces)
@@ -774,7 +826,7 @@ class VouchModal(discord.ui.Modal, title="⭐ Laisser un avis"):
 
 @bot.command(name="vouches")
 async def vouch_command(ctx):
-    """Commande +vouches : ouvre le formulaire de vouch."""
+    """Commande !vouches : ouvre le formulaire de vouch."""
     channel = ctx.channel
     guild = ctx.guild
     cfg = get_guild_config(str(guild.id))
@@ -998,7 +1050,7 @@ async def backup_create(interaction: discord.Interaction):
                 "name": channel.name, "type": str(channel.type), "position": channel.position
             })
     filename = f"backup_{guild.id}_{datetime.datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.json"
-    with open(filename, "w", encoding="utf-8") as f:
+    with open(os.path.join(DATA_DIR, filename), "w", encoding="utf-8") as f:
         json.dump(backup, f, ensure_ascii=False, indent=4)
     await interaction.followup.send(
         f"✅ Backup créée !\n📁 `{filename}`\n📊 **{len(backup['roles'])}** rôles | **{len(backup['categories'])}** catégories",
@@ -1009,7 +1061,7 @@ async def backup_create(interaction: discord.Interaction):
 @tree.command(name="backup-list", description="Liste les backups disponibles")
 @app_commands.checks.has_permissions(administrator=True)
 async def backup_list(interaction: discord.Interaction):
-    files = [f for f in os.listdir(".") if f.startswith(f"backup_{interaction.guild.id}")]
+    files = [f for f in os.listdir(DATA_DIR) if f.startswith(f"backup_{interaction.guild.id}")]
     if not files:
         await interaction.response.send_message("❌ Aucune backup trouvée.", ephemeral=True)
         return
@@ -1069,7 +1121,21 @@ def _seed_voice_sessions():
                     voice_since.setdefault((str(guild.id), str(m.id)), now)
 
 
+# Barème du classement général (modifiable)
+POINTS_MESSAGE = 1
+POINTS_COMMANDE = 1
+POINTS_MINUTE_VOCAL = 1
+POINTS_EVENT = 30
+
+
 def _stat_value(gid: str, uid: str, key: str) -> float:
+    if key == "general":
+        return int(
+            _stat_value(gid, uid, "messages") * POINTS_MESSAGE
+            + _stat_value(gid, uid, "commands") * POINTS_COMMANDE
+            + _stat_value(gid, uid, "voice") // 60 * POINTS_MINUTE_VOCAL
+            + _stat_value(gid, uid, "events") * POINTS_EVENT
+        )
     base = stats.get(gid, {}).get(uid, {}).get(key, 0)
     if key == "voice" and (gid, uid) in voice_since:
         base += max(0, time.time() - voice_since[(gid, uid)])
@@ -1078,7 +1144,7 @@ def _stat_value(gid: str, uid: str, key: str) -> float:
 
 def _leaderboard(gid: str, key: str):
     uids = set(stats.get(gid, {}).keys())
-    if key == "voice":
+    if key in ("voice", "general"):
         uids |= {u for (g, u) in voice_since if g == gid}
     rows = [(uid, _stat_value(gid, uid, key)) for uid in uids]
     rows = [r for r in rows if r[1] > 0]
@@ -1109,6 +1175,18 @@ def fmt_duration(seconds: float) -> str:
 
 def fmt_num(n) -> str:
     return f"{int(n):,}".replace(",", " ")
+
+
+def barre(valeur: float, maximum: float, taille: int = 10) -> str:
+    plein = round(taille * valeur / maximum) if maximum > 0 else 0
+    if valeur > 0:
+        plein = max(1, plein)
+    plein = min(taille, plein)
+    return "▰" * plein + "▱" * (taille - plein)
+
+
+def medaille(rang: int) -> str:
+    return {1: "🥇 1er", 2: "🥈 2e", 3: "🥉 3e"}.get(rang, f"#{rang}")
 
 
 @bot.listen("on_message")
@@ -1219,24 +1297,44 @@ async def infos_member(interaction: discord.Interaction, membre: discord.Member 
     gid, uid = str(interaction.guild.id), str(membre.id)
     st = _user_stats(gid, uid)
 
-    def rank(key):
-        r = _rank_of(gid, uid, key)
-        return f" · #{r}" if r else ""
+    def bloc(key, texte):
+        """Valeur + rang + barre de progression par rapport au 1er du serveur."""
+        rows = _leaderboard(gid, key)
+        rang = next((i for i, (u, _) in enumerate(rows, start=1) if u == uid), None)
+        if rang is None:
+            return f"**{texte}**\n{barre(0, 1)}\nNon classé"
+        valeur = next(v for u, v in rows if u == uid)
+        return f"**{texte}**\n{barre(valeur, rows[0][1])}\n{medaille(rang)} sur {len(rows)}"
 
-    embed = discord.Embed(title=f"📊 Stats de {membre.display_name}", color=discord.Color.blurple())
+    couleur = membre.color if membre.color.value else discord.Color.blurple()
+    embed = discord.Embed(color=couleur, timestamp=discord.utils.utcnow())
+    embed.set_author(name=f"Profil de {membre.display_name}", icon_url=membre.display_avatar.url)
     embed.set_thumbnail(url=membre.display_avatar.url)
-    embed.add_field(name="💬 Messages", value=f"**{fmt_num(st['messages'])}**{rank('messages')}", inline=True)
-    embed.add_field(name="⚡ Commandes", value=f"**{fmt_num(st['commands'])}**{rank('commands')}", inline=True)
-    embed.add_field(name="🎙️ Temps en vocal", value=f"**{fmt_duration(_stat_value(gid, uid, 'voice'))}**{rank('voice')}", inline=True)
-    embed.add_field(name="🏆 Events participés", value=f"**{fmt_num(st['events'])}**{rank('events')}", inline=True)
+
+    points = _stat_value(gid, uid, "general")
+    rang_general = _rank_of(gid, uid, "general")
+    lignes = [f"### 👑 {fmt_num(points)} points" + (f" · {medaille(rang_general)}" if rang_general else "")]
+    if membre.top_role != interaction.guild.default_role:
+        lignes.append(f"🎖️ Rôle principal : {membre.top_role.mention}")
+    if membre.joined_at:
+        lignes.append(f"📆 Arrivé {discord.utils.format_dt(membre.joined_at, 'R')}")
+    embed.description = "\n".join(lignes)
+
+    embed.add_field(name="💬 Messages", value=bloc("messages", fmt_num(st["messages"])), inline=True)
+    embed.add_field(name="🎙️ Vocal", value=bloc("voice", fmt_duration(_stat_value(gid, uid, "voice"))), inline=True)
+    embed.add_field(name="\u200b", value="\u200b", inline=True)  # force 2 colonnes
+    embed.add_field(name="⚡ Commandes", value=bloc("commands", fmt_num(st["commands"])), inline=True)
+    embed.add_field(name="🏆 Events", value=bloc("events", fmt_num(st["events"])), inline=True)
+    embed.add_field(name="\u200b", value="\u200b", inline=True)
     if st["events_by"]:
-        detail = "\n".join(f"• {name} : **{n}**" for name, n in sorted(st["events_by"].items(), key=lambda x: -x[1]))
-        embed.add_field(name="📅 Détail des events", value=detail, inline=False)
-    embed.set_footer(text=f"Membre depuis le {membre.joined_at.strftime('%d/%m/%Y')}" if membre.joined_at else "")
-    await interaction.response.send_message(embed=embed)
+        detail = " · ".join(f"{name} **×{n}**" for name, n in sorted(st["events_by"].items(), key=lambda x: -x[1]))
+        embed.add_field(name="📅 Détail des events", value=detail[:1024], inline=False)
+    embed.set_footer(text=interaction.guild.name, icon_url=interaction.guild.icon.url if interaction.guild.icon else None)
+    await interaction.response.send_message(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
 
 CLASSEMENT_CATEGORIES = {
+    "general":  ("👑 Général", "general", lambda v: f"{fmt_num(v)} pts"),
     "messages": ("💬 Messages", "messages", lambda v: f"{fmt_num(v)} msg"),
     "vocal":    ("🎙️ Temps en vocal", "voice", lambda v: fmt_duration(v)),
     "commandes": ("⚡ Commandes", "commands", lambda v: f"{fmt_num(v)} cmd"),
@@ -1247,6 +1345,7 @@ CLASSEMENT_CATEGORIES = {
 @tree.command(name="classement", description="Affiche le classement du serveur (le meilleur en haut)")
 @app_commands.describe(categorie="Ce que tu veux classer")
 @app_commands.choices(categorie=[
+    app_commands.Choice(name="👑 Général (toutes les stats)", value="general"),
     app_commands.Choice(name="💬 Messages", value="messages"),
     app_commands.Choice(name="🎙️ Temps en vocal", value="vocal"),
     app_commands.Choice(name="⚡ Commandes", value="commandes"),
@@ -1257,7 +1356,11 @@ async def classement(interaction: discord.Interaction, categorie: str = "message
     gid = str(interaction.guild.id)
     rows = _leaderboard(gid, key)
 
-    embed = discord.Embed(title=f"🏆 Classement — {titre}", color=discord.Color.gold())
+    guild = interaction.guild
+    embed = discord.Embed(title=f"Classement · {titre}", color=discord.Color.gold(), timestamp=discord.utils.utcnow())
+    embed.set_author(name=guild.name, icon_url=guild.icon.url if guild.icon else None)
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
     if not rows:
         embed.description = "Personne n'a encore de stats ici, lance la machine ! 🚀"
     else:
@@ -1265,13 +1368,29 @@ async def classement(interaction: discord.Interaction, categorie: str = "message
         lines = []
         for i, (uid, value) in enumerate(rows[:10], start=1):
             prefix = medals[i - 1] if i <= 3 else f"`{i}.`"
-            lines.append(f"{prefix} <@{uid}> — **{fmt(value)}**")
+            lines.append(f"{prefix} <@{uid}> · **{fmt(value)}**")
+            if key == "general":
+                lines.append(
+                    f"┗ 💬 {fmt_num(_stat_value(gid, uid, 'messages'))}"
+                    f" · 🎙️ {fmt_duration(_stat_value(gid, uid, 'voice'))}"
+                    f" · ⚡ {fmt_num(_stat_value(gid, uid, 'commands'))}"
+                    f" · 🏆 {fmt_num(_stat_value(gid, uid, 'events'))}"
+                )
+            else:
+                lines.append(f"┗ {barre(value, rows[0][1])}")
         embed.description = "\n".join(lines)
+        if key == "general":
+            embed.add_field(
+                name="Barème",
+                value=(f"💬 message = {POINTS_MESSAGE} · 🎙️ minute de vocal = {POINTS_MINUTE_VOCAL}"
+                       f" · ⚡ commande = {POINTS_COMMANDE} · 🏆 event = {POINTS_EVENT}"),
+                inline=False
+            )
         me = str(interaction.user.id)
         my_rank = next((i for i, (u, _) in enumerate(rows, start=1) if u == me), None)
-        if my_rank and my_rank > 10:
-            embed.set_footer(text=f"Ta position : #{my_rank} — {fmt(rows[my_rank - 1][1])}")
-        elif not my_rank:
+        if my_rank:
+            embed.set_footer(text=f"Ta position : #{my_rank} sur {len(rows)} ({fmt(rows[my_rank - 1][1])})")
+        else:
             embed.set_footer(text="Tu n'es pas encore classé.")
     await interaction.response.send_message(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
@@ -1422,27 +1541,723 @@ async def event_ping_off(interaction: discord.Interaction):
 
 
 # ══════════════════════════════════════════
+#         GIVEAWAYS
+# ══════════════════════════════════════════
+# giveaways = {message_id: {guild_id, channel_id, lot, gagnants, end_ts, host_id, couleur, image,
+#                           participants: [uid], termine: bool, annonce: bool, tires: [uid]}}
+giveaways = _read_json(GIVEAWAYS_FILE, {})
+giveaway_lock = asyncio.Lock()
+
+GIVEAWAY_MAX_JOURS = 60
+GIVEAWAY_CONSERVATION_JOURS = 30  # durée pendant laquelle on peut encore reroll
+
+
+def save_giveaways():
+    _write_json(GIVEAWAYS_FILE, giveaways)
+
+
+def parse_duree(texte: str):
+    """'1j 2h 30m' → secondes. None si le format est invalide."""
+    texte = (texte or "").lower().replace(" ", "")
+    if not re.fullmatch(r"(\d+(?:j|d|h|min|m))+", texte):
+        return None
+    unites = {"j": 86400, "d": 86400, "h": 3600, "min": 60, "m": 60}
+    return sum(int(n) * unites[u] for n, u in re.findall(r"(\d+)(j|d|h|min|m)", texte))
+
+
+def _giveaway_embed(g: dict) -> discord.Embed:
+    fin = int(g["end_ts"])
+    embed = discord.Embed(title=f"🎉 {g['lot']}", color=discord.Color(g["couleur"]))
+    if g["termine"]:
+        gagnants = ", ".join(f"<@{u}>" for u in g["tires"]) or "Personne 😢"
+        embed.description = (
+            f"**Giveaway terminé** <t:{fin}:R>\n\n"
+            f"🏆 Gagnant{'s' if len(g['tires']) > 1 else ''} : {gagnants}\n"
+            f"👥 Participants : **{len(g['participants'])}**\n"
+            f"👤 Organisé par <@{g['host_id']}>"
+        )
+    else:
+        embed.description = (
+            f"Clique sur le bouton pour participer !\n\n"
+            f"⏰ Fin : <t:{fin}:R> (<t:{fin}:f>)\n"
+            f"🏆 Nombre de gagnants : **{g['gagnants']}**\n"
+            f"👤 Organisé par <@{g['host_id']}>"
+        )
+    if g.get("image"):
+        embed.set_image(url=g["image"])
+    return embed
+
+
+class GiveawayView(discord.ui.View):
+    def __init__(self, count: int = 0):
+        super().__init__(timeout=None)
+        self.participer.label = f"Participer ({count})"
+
+    @discord.ui.button(label="Participer (0)", emoji="🎉", style=discord.ButtonStyle.primary, custom_id="giveaway_join")
+    async def participer(self, interaction: discord.Interaction, button: discord.ui.Button):
+        g = giveaways.get(str(interaction.message.id))
+        if g is None or g["termine"] or time.time() >= g["end_ts"]:
+            await interaction.response.send_message("⏱️ Ce giveaway est terminé.", ephemeral=True)
+            return
+        uid = str(interaction.user.id)
+        if uid in g["participants"]:  # 2e clic = on annule
+            g["participants"].remove(uid)
+            msg = "❌ Tu ne participes plus à ce giveaway."
+        else:
+            g["participants"].append(uid)
+            msg = f"✅ Participation enregistrée pour **{g['lot']}**, bonne chance !"
+        save_giveaways()
+        await interaction.response.edit_message(view=GiveawayView(len(g["participants"])))
+        await interaction.followup.send(msg, ephemeral=True)
+
+
+async def _tirer_gagnants(guild: discord.Guild, participants: list, nombre: int) -> list:
+    """Tirage au sort, en ignorant ceux qui ont quitté le serveur."""
+    melange = random.sample(participants, len(participants))
+    tires = []
+    for uid in melange:
+        if len(tires) >= nombre:
+            break
+        if guild.get_member(int(uid)) is None:
+            try:
+                await guild.fetch_member(int(uid))
+            except discord.NotFound:
+                continue
+        tires.append(uid)
+    return tires
+
+
+async def _finir_giveaway(mid: str):
+    """Tire les gagnants puis les annonce. Si Discord plante entre les deux, l'annonce est retentée
+    au tour suivant avec les MÊMES gagnants (ils sont déjà enregistrés)."""
+    async with giveaway_lock:
+        g = giveaways.get(mid)
+        if g is None or g["annonce"]:
+            return
+        guild = bot.get_guild(int(g["guild_id"]))
+        if guild is None:
+            return
+        channel = guild.get_channel_or_thread(g["channel_id"])
+        if channel is None:  # salon supprimé
+            g["termine"] = g["annonce"] = True
+            save_giveaways()
+            return
+
+        try:
+            message = await channel.fetch_message(int(mid))
+        except discord.NotFound:  # message supprimé = giveaway annulé
+            g["termine"] = g["annonce"] = True
+            save_giveaways()
+            return
+
+        if not g["termine"]:
+            g["tires"] = await _tirer_gagnants(guild, g["participants"], g["gagnants"])
+            g["end_ts"] = min(g["end_ts"], time.time())
+            g["termine"] = True
+            save_giveaways()
+
+        await message.edit(embed=_giveaway_embed(g), view=None)
+        if g["tires"]:
+            noms = ", ".join(f"<@{u}>" for u in g["tires"])
+            texte = f"🎉 Félicitations {noms} ! Vous gagnez **{g['lot']}** !" if len(g["tires"]) > 1 \
+                else f"🎉 Félicitations {noms} ! Tu gagnes **{g['lot']}** !"
+        else:
+            texte = f"😢 Personne n'a participé au giveaway **{g['lot']}**, pas de gagnant."
+        await message.reply(texte, allowed_mentions=discord.AllowedMentions(users=True, replied_user=False))
+        g["annonce"] = True
+        save_giveaways()
+
+
+@tasks.loop(seconds=15)
+async def giveaway_loop():
+    now = time.time()
+    for mid, g in list(giveaways.items()):
+        if g["annonce"]:
+            if now - g["end_ts"] > GIVEAWAY_CONSERVATION_JOURS * 86400:
+                giveaways.pop(mid, None)
+                save_giveaways()
+            continue
+        if g["termine"] or now >= g["end_ts"]:
+            try:
+                await _finir_giveaway(mid)
+            except Exception as e:  # un giveaway en erreur ne doit pas arrêter la boucle
+                print(f"[Giveaway] Fin impossible pour {mid}, nouvel essai bientôt : {e}")
+
+
+@giveaway_loop.before_loop
+async def _before_giveaway_loop():
+    await bot.wait_until_ready()
+
+
+def _choix_giveaways(termine: bool):
+    async def autocomplete(interaction: discord.Interaction, current: str):
+        gid = str(interaction.guild_id)
+        trouves = [
+            (mid, g) for mid, g in giveaways.items()
+            if g["guild_id"] == gid and g["termine"] == termine and current.lower() in g["lot"].lower()
+        ]
+        trouves.sort(key=lambda x: x[1]["end_ts"], reverse=termine)
+        return [
+            app_commands.Choice(name=f"{g['lot'][:70]} ({len(g['participants'])} participants)", value=mid)
+            for mid, g in trouves[:25]
+        ]
+    return autocomplete
+
+
+@tree.command(name="giveaway", description="Lance un giveaway dans ce salon")
+@app_commands.describe(
+    lot="Ce qu'il y a à gagner",
+    duree="Durée, ex : 30m, 2h, 1j, 1j 12h",
+    gagnants="Nombre de gagnants (1 par défaut)",
+    couleur="Couleur hex sans # (ex: ff0000)",
+    image="URL d'une image (optionnel)"
+)
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+async def giveaway_start(interaction: discord.Interaction, lot: app_commands.Range[str, 1, 200], duree: str,
+                         gagnants: app_commands.Range[int, 1, 20] = 1, couleur: str = None, image: str = None):
+    secondes = parse_duree(duree)
+    if secondes is None or not 60 <= secondes <= GIVEAWAY_MAX_JOURS * 86400:
+        await interaction.response.send_message(
+            f"❌ Durée invalide. Exemples : `30m`, `2h`, `1j 12h` (entre 1 minute et {GIVEAWAY_MAX_JOURS} jours).",
+            ephemeral=True
+        )
+        return
+    if image and not url_valide(image):
+        await interaction.response.send_message(URL_INVALIDE, ephemeral=True)
+        return
+    g = {
+        "guild_id": str(interaction.guild.id), "channel_id": interaction.channel.id,
+        "lot": lot, "gagnants": gagnants, "end_ts": time.time() + secondes,
+        "host_id": interaction.user.id,
+        "couleur": parse_couleur(couleur, discord.Color.fuchsia()).value,
+        "image": image.strip() if image else None,
+        "participants": [], "termine": False, "annonce": False, "tires": [],
+    }
+    await interaction.response.defer(ephemeral=True)
+    message = await interaction.channel.send(embed=_giveaway_embed(g), view=GiveawayView())
+    giveaways[str(message.id)] = g
+    save_giveaways()
+    await interaction.followup.send("✅ Giveaway lancé !", ephemeral=True)
+
+
+@tree.command(name="giveaway-fin", description="Termine un giveaway tout de suite et tire les gagnants")
+@app_commands.describe(giveaway="Le giveaway à terminer")
+@app_commands.autocomplete(giveaway=_choix_giveaways(termine=False))
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+async def giveaway_end(interaction: discord.Interaction, giveaway: str):
+    g = giveaways.get(giveaway)
+    if g is None or g["guild_id"] != str(interaction.guild.id) or g["termine"]:
+        await interaction.response.send_message("❌ Giveaway introuvable ou déjà terminé.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    await _finir_giveaway(giveaway)
+    await interaction.followup.send("✅ Giveaway terminé.", ephemeral=True)
+
+
+@tree.command(name="giveaway-reroll", description="Retire au sort un nouveau gagnant")
+@app_commands.describe(giveaway="Le giveaway terminé", nombre="Nombre de nouveaux gagnants (1 par défaut)")
+@app_commands.autocomplete(giveaway=_choix_giveaways(termine=True))
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+async def giveaway_reroll(interaction: discord.Interaction, giveaway: str, nombre: app_commands.Range[int, 1, 20] = 1):
+    g = giveaways.get(giveaway)
+    if g is None or g["guild_id"] != str(interaction.guild.id) or not g["termine"]:
+        await interaction.response.send_message("❌ Giveaway introuvable ou pas encore terminé.", ephemeral=True)
+        return
+    await interaction.response.defer()
+    async with giveaway_lock:
+        # Ceux qui ont déjà été tirés ne peuvent pas regagner
+        restants = [u for u in g["participants"] if u not in g["tires"]]
+        nouveaux = await _tirer_gagnants(interaction.guild, restants, nombre)
+        g["tires"].extend(nouveaux)
+        save_giveaways()
+    if not nouveaux:
+        await interaction.followup.send("❌ Plus aucun participant disponible pour un reroll.")
+        return
+    noms = ", ".join(f"<@{u}>" for u in nouveaux)
+    await interaction.followup.send(
+        f"🔁 Nouveau tirage pour **{g['lot']}** : félicitations {noms} ! 🎉",
+        allowed_mentions=discord.AllowedMentions(users=True)
+    )
+
+
+# ══════════════════════════════════════════
+#         EFFECTIF ET RANKUP
+# ══════════════════════════════════════════
+# Les grades sont des rôles choisis avec /grade-ajouter (config "grades").
+# Leur ordre est celui des rôles dans les paramètres du serveur Discord.
+rankups = _read_json(RANKUPS_FILE, {})  # {guild_id: [{type, user, avant, apres, par, raison, ts}]}
+
+GRADES_MAX = 20
+RANKUPS_MAX = 500  # historique conservé par serveur
+
+
+def _grades(guild: discord.Guild) -> list:
+    """Grades du plus bas au plus haut."""
+    roles = [guild.get_role(rid) for rid in get_guild_config(str(guild.id)).get("grades", [])]
+    return sorted(r for r in roles if r)
+
+
+def _grade_actuel(membre: discord.Member, grades: list):
+    portes = [g for g in grades if g in membre.roles]
+    return portes[-1] if portes else None
+
+
+@tree.command(name="grade-ajouter", description="Ajoute un rôle à la liste des grades de l'effectif")
+@app_commands.describe(role="Le rôle à compter comme un grade")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(administrator=True)
+async def grade_ajouter(interaction: discord.Interaction, role: discord.Role):
+    guild = interaction.guild
+    ids = [g.id for g in _grades(guild)]
+    if role.is_default() or role.managed:
+        await interaction.response.send_message("❌ Ce rôle ne peut pas servir de grade.", ephemeral=True)
+        return
+    if role.id in ids:
+        await interaction.response.send_message(f"❌ {role.mention} est déjà un grade.", ephemeral=True)
+        return
+    if len(ids) >= GRADES_MAX:
+        await interaction.response.send_message(f"❌ Maximum {GRADES_MAX} grades.", ephemeral=True)
+        return
+    set_guild_value(str(guild.id), "grades", ids + [role.id])
+    effectif_a_jour.discard(guild.id)
+    ordre = " → ".join(g.mention for g in _grades(guild))
+    texte = f"✅ Grade ajouté. Ordre actuel, du plus bas au plus haut :\n{ordre}"
+    if role >= guild.me.top_role:
+        texte += f"\n⚠️ Mets le rôle du bot **au-dessus** de {role.mention}, sinon `/rankup` ne pourra pas le donner."
+    await interaction.response.send_message(texte, ephemeral=True)
+
+
+@tree.command(name="grade-retirer", description="Retire un rôle de la liste des grades (ne supprime pas le rôle)")
+@app_commands.describe(role="Le grade à retirer de la liste")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(administrator=True)
+async def grade_retirer(interaction: discord.Interaction, role: discord.Role):
+    ids = [g.id for g in _grades(interaction.guild)]
+    if role.id not in ids:
+        await interaction.response.send_message("❌ Ce rôle n'est pas dans la liste des grades.", ephemeral=True)
+        return
+    ids.remove(role.id)
+    set_guild_value(str(interaction.guild.id), "grades", ids)
+    effectif_a_jour.discard(interaction.guild.id)
+    await interaction.response.send_message(f"✅ {role.mention} n'est plus compté comme un grade.", ephemeral=True)
+
+
+def _liste_mentions(membres: list, limite: int) -> str:
+    """Liste de mentions qui ne dépasse jamais la limite de caractères de Discord."""
+    texte = ""
+    for i, m in enumerate(membres):
+        suite = f"{' ' if texte else ''}{m.mention}"
+        if len(texte) + len(suite) > limite - 20:
+            return f"{texte} … +{len(membres) - i}"
+        texte += suite
+    return texte or "*Personne*"
+
+
+def _effectif_embed(guild: discord.Guild, titre: str, couleur: int, image: str) -> discord.Embed:
+    grades = _grades(guild)
+    # Chaque membre est compté une seule fois, dans son grade le plus haut
+    par_grade = {g.id: [] for g in grades}
+    for m in guild.members:
+        actuel = None if m.bot else _grade_actuel(m, grades)
+        if actuel:
+            par_grade[actuel.id].append(m)
+    total = sum(len(v) for v in par_grade.values())
+
+    embed = discord.Embed(
+        title=titre, description=f"👥 **{total}** membre{'s' if total > 1 else ''} dans l'effectif",
+        color=discord.Color(couleur), timestamp=discord.utils.utcnow()
+    )
+    embed.set_footer(text="Mis à jour automatiquement")
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    limite = min(1024, 3000 // max(1, len(grades)))  # un embed est limité à 6000 caractères au total
+    for g in reversed(grades):
+        membres = sorted(par_grade[g.id], key=lambda m: m.display_name.lower())
+        embed.add_field(name=f"{g.name} ({len(membres)})", value=_liste_mentions(membres, limite), inline=False)
+
+    derniers = rankups.get(str(guild.id), [])[-5:]
+    if derniers:
+        lignes = []
+        for r in reversed(derniers):
+            icone = "🔻" if r.get("type") == "derank" else "🔺"
+            avant = f"<@&{r['avant']}>" if r["avant"] else "aucun"
+            apres = f"<@&{r['apres']}>" if r["apres"] else "aucun"
+            lignes.append(f"{icone} <t:{int(r['ts'])}:d> <@{r['user']}> : {avant} → {apres}")
+        embed.add_field(name="📈 Derniers rankups / deranks", value="\n".join(lignes), inline=False)
+    if image:
+        embed.set_image(url=image)
+    return embed
+
+
+# Chaque message /effectif est mémorisé (config "effectif_panels") et modifié quand un grade change.
+EFFECTIF_PANELS_MAX = 5  # par serveur, les plus anciens ne sont plus mis à jour
+effectif_a_jour = set()  # serveurs dont les messages sont déjà à jour
+
+
+def _retirer_panel(gid: str, message_id: int):
+    panels = get_guild_config(gid).get("effectif_panels", [])
+    set_guild_value(gid, "effectif_panels", [p for p in panels if p["message_id"] != message_id])
+
+
+async def _maj_effectif(guild: discord.Guild):
+    gid = str(guild.id)
+    for p in get_guild_config(gid).get("effectif_panels", []):
+        channel = guild.get_channel_or_thread(p["channel_id"])
+        if channel is None:
+            _retirer_panel(gid, p["message_id"])
+            continue
+        try:
+            await channel.get_partial_message(p["message_id"]).edit(
+                embed=_effectif_embed(guild, p["titre"], p["couleur"], p["image"]),
+                allowed_mentions=discord.AllowedMentions.none()
+            )
+        except discord.NotFound:  # message supprimé : on arrête de le suivre
+            _retirer_panel(gid, p["message_id"])
+        except discord.Forbidden:
+            print(f"[Effectif] Pas accès au salon {p['channel_id']} dans {guild.name}")
+
+
+@tasks.loop(seconds=15)
+async def effectif_loop():
+    """Regroupe les changements : au plus une modification toutes les 15 s, même si 20 rôles bougent."""
+    for guild in bot.guilds:
+        if guild.id in effectif_a_jour or guild.unavailable or not guild.chunked:
+            continue
+        effectif_a_jour.add(guild.id)  # avant la mise à jour, pour ne rater aucun changement pendant
+        try:
+            await _maj_effectif(guild)
+        except Exception as e:
+            effectif_a_jour.discard(guild.id)
+            print(f"[Effectif] Mise à jour impossible pour {guild.name}, nouvel essai bientôt : {e}")
+
+
+@effectif_loop.before_loop
+async def _before_effectif_loop():
+    await bot.wait_until_ready()
+
+
+@bot.listen("on_member_update")
+async def effectif_on_member_update(before: discord.Member, after: discord.Member):
+    if before.roles != after.roles:
+        effectif_a_jour.discard(after.guild.id)
+
+
+@bot.listen("on_member_join")
+@bot.listen("on_member_remove")
+async def effectif_on_member(member: discord.Member):
+    effectif_a_jour.discard(member.guild.id)
+
+
+@bot.listen("on_guild_role_delete")
+async def effectif_on_role_delete(role: discord.Role):
+    effectif_a_jour.discard(role.guild.id)
+
+
+@bot.listen("on_guild_role_update")
+async def effectif_on_role_update(before: discord.Role, after: discord.Role):
+    if before.name != after.name or before.position != after.position:
+        effectif_a_jour.discard(after.guild.id)
+
+
+@tree.command(name="effectif", description="Affiche l'effectif par grade dans ce salon, mis à jour automatiquement")
+@app_commands.describe(
+    titre="Titre de l'embed (optionnel)",
+    couleur="Couleur hex sans # (ex: ff0000)",
+    image="URL d'une image (optionnel)"
+)
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_roles=True)
+async def effectif(interaction: discord.Interaction, titre: app_commands.Range[str, 1, 200] = "📋 Effectif",
+                   couleur: str = None, image: str = None):
+    guild = interaction.guild
+    if not _grades(guild):
+        await interaction.response.send_message(
+            "❌ Aucun grade configuré. Un admin doit d'abord utiliser `/grade-ajouter` pour chaque rôle.", ephemeral=True)
+        return
+    if image and not url_valide(image):
+        await interaction.response.send_message(URL_INVALIDE, ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    panel = {
+        "titre": titre, "couleur": parse_couleur(couleur, discord.Color.blurple()).value,
+        "image": image.strip() if image else None
+    }
+    message = await interaction.channel.send(
+        embed=_effectif_embed(guild, **panel), allowed_mentions=discord.AllowedMentions.none())
+    panel.update(channel_id=interaction.channel.id, message_id=message.id)
+    panels = get_guild_config(str(guild.id)).get("effectif_panels", [])
+    set_guild_value(str(guild.id), "effectif_panels", (panels + [panel])[-EFFECTIF_PANELS_MAX:])
+    await interaction.followup.send("✅ Effectif envoyé, il se mettra à jour tout seul.", ephemeral=True)
+
+
+async def _changer_grade(interaction: discord.Interaction, membre: discord.Member, grades: list, actuel, nouveau,
+                         derank: bool, raison: str, couleur: str, image: str):
+    """Partie commune à /rankup et /derank : change le rôle, enregistre, annonce et log."""
+    guild = interaction.guild
+    nom = "Derank" if derank else "Rankup"
+    icone = "📉" if derank else "📈"
+    await interaction.response.defer()
+    # Le nouveau grade remplace les anciens, les autres rôles ne bougent pas
+    roles = [r for r in membre.roles if not r.is_default() and r not in grades] + ([nouveau] if nouveau else [])
+    try:
+        await membre.edit(roles=roles, reason=f"{nom} par {interaction.user}")
+    except discord.Forbidden:
+        await interaction.followup.send("❌ Discord refuse la modification : vérifie que mon rôle est au-dessus des grades.")
+        return
+
+    historique = rankups.setdefault(str(guild.id), [])
+    historique.append({
+        "type": nom.lower(), "user": membre.id, "avant": actuel.id if actuel else None,
+        "apres": nouveau.id if nouveau else None, "par": interaction.user.id, "raison": raison, "ts": time.time()
+    })
+    del historique[:-RANKUPS_MAX]
+    _write_json(RANKUPS_FILE, rankups)
+    effectif_a_jour.discard(guild.id)
+
+    if derank:
+        defaut = discord.Color.red()
+        description = f"{membre.mention} descend en grade."
+    else:
+        defaut = nouveau.color if nouveau.color.value else discord.Color.green()
+        description = f"Félicitations {membre.mention} ! 🎉"
+    embed = discord.Embed(
+        title=f"{icone} {nom}{'' if derank else ' !'}", description=description,
+        color=parse_couleur(couleur, defaut), timestamp=discord.utils.utcnow()
+    )
+    embed.set_thumbnail(url=membre.display_avatar.url)
+    embed.add_field(name="Ancien grade", value=actuel.mention if actuel else "Aucun", inline=True)
+    embed.add_field(name="Nouveau grade", value=nouveau.mention if nouveau else "Aucun", inline=True)
+    if raison:
+        embed.add_field(name="Raison", value=raison, inline=False)
+    embed.set_footer(text=f"Par {interaction.user.display_name}")
+    if image:
+        embed.set_image(url=image.strip())
+    await interaction.followup.send(content=membre.mention, embed=embed, allowed_mentions=discord.AllowedMentions(users=[membre]))
+
+    log_embed = discord.Embed(
+        title=f"{icone} {nom}",
+        description=(f"{membre.mention} : {actuel.mention if actuel else 'aucun grade'} → "
+                     f"{nouveau.mention if nouveau else 'aucun grade'}\nPar {interaction.user.mention}"),
+        color=discord.Color.red() if derank else discord.Color.green(), timestamp=discord.utils.utcnow()
+    )
+    if raison:
+        log_embed.add_field(name="Raison", value=raison, inline=False)
+    await send_log(guild, log_embed)
+
+
+@tree.command(name="rankup", description="Fait monter un membre en grade et l'annonce dans ce salon")
+@app_commands.describe(
+    membre="Le membre à faire monter",
+    grade="Le nouveau grade (par défaut : le grade juste au-dessus)",
+    raison="Raison du rankup (optionnel)",
+    couleur="Couleur hex sans # (ex: ff0000)",
+    image="URL d'une image (optionnel)"
+)
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_roles=True)
+async def rankup(interaction: discord.Interaction, membre: discord.Member, grade: discord.Role = None,
+                 raison: app_commands.Range[str, 1, 500] = None, couleur: str = None, image: str = None):
+    guild = interaction.guild
+    grades = _grades(guild)
+    actuel = _grade_actuel(membre, grades)
+
+    erreur = None
+    if not grades:
+        erreur = "Aucun grade configuré. Un admin doit d'abord utiliser `/grade-ajouter`."
+    elif membre.bot:
+        erreur = "Un bot ne peut pas être rankup."
+    elif image and not url_valide(image):
+        erreur = URL_INVALIDE[2:]
+    elif grade is None:
+        position = grades.index(actuel) + 1 if actuel else 0
+        if position >= len(grades):
+            erreur = f"{membre.mention} est déjà au grade maximum ({actuel.mention})."
+        else:
+            grade = grades[position]
+    elif grade not in grades:
+        erreur = f"{grade.mention} n'est pas dans la liste des grades (`/grade-ajouter`)."
+    elif actuel and grade <= actuel:
+        erreur = f"{membre.mention} est déjà {actuel.mention}, ce ne serait pas un rankup."
+
+    if erreur is None:
+        if interaction.user.id != guild.owner_id and grade >= interaction.user.top_role:
+            erreur = "Tu ne peux pas donner un grade supérieur ou égal à ton propre rôle."
+        elif not guild.me.guild_permissions.manage_roles or grade >= guild.me.top_role:
+            erreur = f"Je ne peux pas donner {grade.mention} : il me faut « Gérer les rôles » et mon rôle doit être au-dessus."
+    if erreur:
+        await interaction.response.send_message(f"❌ {erreur}", ephemeral=True)
+        return
+
+    await _changer_grade(interaction, membre, grades, actuel, grade, False, raison, couleur, image)
+
+
+@tree.command(name="derank", description="Fait descendre un membre en grade et l'annonce dans ce salon")
+@app_commands.describe(
+    membre="Le membre à faire descendre",
+    grade="Le nouveau grade (par défaut : le grade juste en dessous)",
+    raison="Raison du derank (optionnel)",
+    couleur="Couleur hex sans # (ex: ff0000)",
+    image="URL d'une image (optionnel)"
+)
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_roles=True)
+async def derank(interaction: discord.Interaction, membre: discord.Member, grade: discord.Role = None,
+                 raison: app_commands.Range[str, 1, 500] = None, couleur: str = None, image: str = None):
+    guild = interaction.guild
+    grades = _grades(guild)
+    actuel = _grade_actuel(membre, grades)
+
+    erreur = None
+    if not grades:
+        erreur = "Aucun grade configuré. Un admin doit d'abord utiliser `/grade-ajouter`."
+    elif actuel is None:
+        erreur = f"{membre.mention} n'a aucun grade."
+    elif image and not url_valide(image):
+        erreur = URL_INVALIDE[2:]
+    elif grade is not None and grade not in grades:
+        erreur = f"{grade.mention} n'est pas dans la liste des grades (`/grade-ajouter`)."
+    elif grade is not None and grade >= actuel:
+        erreur = f"{membre.mention} est {actuel.mention}, ce ne serait pas un derank."
+    elif interaction.user.id != guild.owner_id and membre.top_role >= interaction.user.top_role:
+        erreur = "Tu ne peux pas derank ce membre (rôle supérieur ou égal au tien)."
+    elif not guild.me.guild_permissions.manage_roles or actuel >= guild.me.top_role:
+        erreur = f"Je ne peux pas retirer {actuel.mention} : il me faut « Gérer les rôles » et mon rôle doit être au-dessus."
+    if erreur:
+        await interaction.response.send_message(f"❌ {erreur}", ephemeral=True)
+        return
+
+    if grade is None:
+        position = grades.index(actuel)
+        grade = grades[position - 1] if position > 0 else None  # déjà au plus bas : sort de l'effectif
+    await _changer_grade(interaction, membre, grades, actuel, grade, True, raison, couleur, image)
+
+
+# ══════════════════════════════════════════
+#         PROFIL DU BOT (par serveur)
+# ══════════════════════════════════════════
+AVATAR_MAX_OCTETS = 8 * 1024 * 1024
+
+
+def _type_image(data: bytes):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+async def _telecharger_image(url: str) -> str:
+    """Télécharge l'image et la renvoie au format attendu par Discord. ValueError si ça ne va pas."""
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+            async with session.get(url) as r:
+                if r.status != 200:
+                    raise ValueError(f"le site de l'image répond une erreur {r.status}")
+                data = bytearray()
+                async for morceau in r.content.iter_chunked(65536):
+                    data += morceau
+                    if len(data) > AVATAR_MAX_OCTETS:
+                        raise ValueError("l'image est trop lourde (8 Mo max)")
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        raise ValueError("impossible de télécharger l'image")
+    data = bytes(data)
+    mime = _type_image(data)
+    if mime is None:
+        raise ValueError("le lien ne mène pas directement à une image (PNG, JPG, GIF ou WEBP)")
+    return f"data:{mime};base64,{base64.b64encode(data).decode()}"
+
+
+@tree.command(name="bot-profil", description="Change le nom, la photo, la bannière et la bio du bot sur CE serveur uniquement")
+@app_commands.describe(
+    nom="Nouveau nom du bot sur ce serveur",
+    image="URL de la nouvelle photo de profil",
+    banniere="URL de la nouvelle bannière",
+    bio="Nouvelle bio du bot sur ce serveur (190 caractères max)",
+    reinitialiser="Remet le nom, la photo, la bannière et la bio d'origine"
+)
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(administrator=True)
+async def bot_profil(interaction: discord.Interaction, nom: app_commands.Range[str, 1, 32] = None,
+                     image: str = None, banniere: str = None, bio: app_commands.Range[str, 1, 190] = None,
+                     reinitialiser: bool = False):
+    if not (nom or image or banniere or bio or reinitialiser):
+        await interaction.response.send_message(
+            "❌ Indique au moins un nom, une image, une bannière, une bio ou `reinitialiser`.", ephemeral=True)
+        return
+    if any(url and not url_valide(url) for url in (image, banniere)):
+        await interaction.response.send_message(URL_INVALIDE, ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    payload = {"nick": None, "avatar": None, "banner": None, "bio": ""} if reinitialiser else {}
+    if nom:
+        payload["nick"] = nom
+    if bio:
+        payload["bio"] = bio
+    for cle, libelle, url in (("avatar", "photo", image), ("banner", "bannière", banniere)):
+        if not url:
+            continue
+        try:
+            payload[cle] = await _telecharger_image(url.strip())
+        except ValueError as e:
+            await interaction.followup.send(f"❌ Rien n'a été modifié, problème avec la {libelle} : {e}.", ephemeral=True)
+            return
+    try:
+        # Appel direct à l'API : marche quelle que soit la version de discord.py installée
+        await bot.http.request(
+            discord.http.Route("PATCH", "/guilds/{guild_id}/members/@me", guild_id=interaction.guild.id),
+            json=payload
+        )
+    except discord.Forbidden:
+        await interaction.followup.send("❌ Il me manque la permission « Changer de pseudo » sur ce serveur.", ephemeral=True)
+        return
+    except discord.HTTPException as e:
+        await interaction.followup.send(
+            f"❌ Discord a refusé (si tu as changé le profil plusieurs fois, attends un peu) : {e.text}"[:1900], ephemeral=True)
+        return
+    await interaction.followup.send("✅ Profil du bot mis à jour sur ce serveur !", ephemeral=True)
+
+
+
+# ══════════════════════════════════════════
 #         GESTION DES ERREURS
 # ══════════════════════════════════════════
 @tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     if isinstance(error, app_commands.MissingPermissions):
-        await interaction.response.send_message("❌ Tu n'as pas la permission d'utiliser cette commande.", ephemeral=True)
+        texte = "❌ Tu n'as pas la permission d'utiliser cette commande."
     else:
-        await interaction.response.send_message(f"❌ Erreur : {str(error)}", ephemeral=True)
+        texte = f"❌ Erreur : {error}"[:1900]
+        print(f"[Commande] {error!r}")
+    # Si la commande a déjà répondu (defer), il faut passer par followup
+    if interaction.response.is_done():
+        await interaction.followup.send(texte, ephemeral=True)
+    else:
+        await interaction.response.send_message(texte, ephemeral=True)
 
 
 # ══════════════════════════════════════════
 #              LANCEMENT
 # ══════════════════════════════════════════
-def _save_on_exit(*_):
+def _save_all():
     now = time.time()
     for key in list(voice_since):
         _flush_voice(key, now)
     save_stats()
+
+
+def _save_on_exit(*_):
+    _save_all()
     sys.exit(0)
 
 
 signal.signal(signal.SIGTERM, _save_on_exit)
 
 bot.run(TOKEN)
+_save_all()  # arrêt demandé depuis l'app MyZo : on sauvegarde aussi
