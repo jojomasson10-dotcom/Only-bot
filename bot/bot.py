@@ -13,6 +13,7 @@ import shutil
 import random
 import re
 import base64
+from collections import deque
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -310,6 +311,13 @@ async def show_config(interaction: discord.Interaction):
     embed.add_field(
         name="🔔 Event ping",
         value=(f"{ev_role.mention} dans {fmt_channel(cfg.get('event_ping_channel'))}" if ev_role and cfg.get("event_ping_channel") else "❌ Non défini"),
+        inline=True
+    )
+    auto = cfg.get("automod", {})
+    liens_txt = {"off": "off", "invitations": "invitations", "tous": "tous les liens"}.get(auto.get("liens", "off"), "off")
+    embed.add_field(
+        name="🛡️ AutoMod",
+        value=f"Liens : **{liens_txt}** · Spam : **{'on' if auto.get('spam') else 'off'}**",
         inline=True
     )
     ok, message = storage_status()
@@ -922,6 +930,7 @@ async def kick(interaction: discord.Interaction, membre: discord.Member, raison:
         await interaction.response.send_message("❌ Tu ne peux pas expulser ce membre (rôle supérieur ou égal).", ephemeral=True)
         return
     await membre.kick(reason=raison)
+    add_sanction(interaction.guild.id, membre.id, "kick", interaction.user.id, raison)
     await interaction.response.send_message(f"✅ **{membre.name}** a été expulsé. Raison : {raison}", ephemeral=True)
 
     log_embed = discord.Embed(
@@ -942,6 +951,7 @@ async def ban(interaction: discord.Interaction, membre: discord.Member, raison: 
         await interaction.response.send_message("❌ Tu ne peux pas bannir ce membre (rôle supérieur ou égal).", ephemeral=True)
         return
     await membre.ban(reason=raison)
+    add_sanction(interaction.guild.id, membre.id, "ban", interaction.user.id, raison)
     await interaction.response.send_message(f"✅ **{membre.name}** a été banni. Raison : {raison}", ephemeral=True)
 
     log_embed = discord.Embed(
@@ -954,6 +964,53 @@ async def ban(interaction: discord.Interaction, membre: discord.Member, raison: 
     await send_log(interaction.guild, log_embed)
 
 
+async def _bannis_autocomplete(interaction: discord.Interaction, current: str):
+    """Propose les utilisateurs bannis pendant que tu tapes (nom ou ID)."""
+    try:
+        resultats = []
+        async for entry in interaction.guild.bans(limit=1000):
+            u = entry.user
+            if current.lower() in u.name.lower() or current in str(u.id):
+                resultats.append(app_commands.Choice(name=f"{u.name} ({u.id})"[:100], value=str(u.id)))
+            if len(resultats) >= 25:
+                break
+        return resultats
+    except (discord.Forbidden, discord.HTTPException):
+        return []
+
+
+@tree.command(name="unban", description="Débannit un utilisateur")
+@app_commands.describe(utilisateur="L'utilisateur banni (choisis dans la liste ou colle son ID)", raison="La raison du débannissement")
+@app_commands.autocomplete(utilisateur=_bannis_autocomplete)
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(ban_members=True)
+async def unban(interaction: discord.Interaction, utilisateur: str, raison: str = "Aucune raison fournie"):
+    if not utilisateur.strip().isdigit():
+        await interaction.response.send_message("❌ Choisis un utilisateur dans la liste ou donne son **ID**.", ephemeral=True)
+        return
+    try:
+        user = await bot.fetch_user(int(utilisateur.strip()))
+        await interaction.guild.unban(user, reason=f"{raison} (par {interaction.user})")
+    except discord.NotFound:
+        await interaction.response.send_message("❌ Cet utilisateur n'est pas banni (ou l'ID est introuvable).", ephemeral=True)
+        return
+    except discord.Forbidden:
+        await interaction.response.send_message("❌ Il me manque la permission « Bannir des membres ».", ephemeral=True)
+        return
+
+    add_sanction(interaction.guild.id, user.id, "unban", interaction.user.id, raison)
+    await interaction.response.send_message(f"✅ **{user.name}** a été débanni. Raison : {raison}", ephemeral=True)
+
+    log_embed = discord.Embed(
+        title="✅ Membre débanni",
+        description=f"**{user.name}** débanni par {interaction.user.mention}.\n**Raison :** {raison}",
+        color=discord.Color.green(),
+        timestamp=datetime.datetime.utcnow()
+    )
+    log_embed.set_footer(text=f"ID : {user.id}")
+    await send_log(interaction.guild, log_embed)
+
+
 @tree.command(name="mute", description="Rend muet un membre (timeout)")
 @app_commands.describe(membre="Le membre à mute", duree="Durée en minutes", raison="Raison")
 @app_commands.checks.has_permissions(moderate_members=True)
@@ -963,6 +1020,7 @@ async def mute(interaction: discord.Interaction, membre: discord.Member, duree: 
         return
     until = discord.utils.utcnow() + datetime.timedelta(minutes=duree)
     await membre.timeout(until, reason=raison)
+    add_sanction(interaction.guild.id, membre.id, "mute", interaction.user.id, f"{raison} ({duree} min)")
     await interaction.response.send_message(f"✅ **{membre.name}** mute pour **{duree} min**. Raison : {raison}", ephemeral=True)
 
     log_embed = discord.Embed(
@@ -990,6 +1048,408 @@ async def unmute(interaction: discord.Interaction, membre: discord.Member):
     )
     log_embed.set_footer(text=f"ID : {membre.id}")
     await send_log(interaction.guild, log_embed)
+
+
+# ══════════════════════════════════════════
+#   MODÉRATION AVANCÉE : warns, historique, ban par ID, AutoMod
+# ══════════════════════════════════════════
+SANCTIONS_FILE = os.path.join(DATA_DIR, "sanctions.json")
+# {guild_id: [ {id, user, type, par, raison, ts, actif(warn seulement)} ]}
+sanctions = _read_json(SANCTIONS_FILE, {})
+SANCTIONS_MAX = 3000  # historique conservé par serveur
+
+# Sanctions automatiques selon le nombre de warns ACTIFS : (nombre de warns, action, minutes)
+WARN_PALIERS = [
+    (3, "mute", 60),   # 3 warns → mute 1 h
+    (5, "kick", 0),    # 5 warns → expulsion
+    (7, "ban", 0),     # 7 warns → ban
+]
+
+TYPES_SANCTION = {
+    "warn":  ("⚠️", "Avertissement"),
+    "mute":  ("🔇", "Mute"),
+    "kick":  ("👢", "Expulsion"),
+    "ban":   ("🔨", "Ban"),
+    "unban": ("✅", "Débannissement"),
+}
+
+
+def add_sanction(guild_id, user_id, type_: str, par_id, raison: str = None) -> dict:
+    liste = sanctions.setdefault(str(guild_id), [])
+    entry = {
+        "id": (liste[-1]["id"] + 1) if liste else 1,
+        "user": int(user_id), "type": type_, "par": int(par_id),
+        "raison": raison or "Aucune raison fournie", "ts": time.time(),
+    }
+    if type_ == "warn":
+        entry["actif"] = True
+    liste.append(entry)
+    del liste[:-SANCTIONS_MAX]
+    _write_json(SANCTIONS_FILE, sanctions)
+    return entry
+
+
+def warns_actifs(guild_id, user_id) -> list:
+    return [s for s in sanctions.get(str(guild_id), [])
+            if s["user"] == int(user_id) and s["type"] == "warn" and s.get("actif")]
+
+
+async def _sanction_auto(guild: discord.Guild, membre: discord.Member, type_: str, minutes: int, raison: str):
+    """Applique la sanction d'un palier. Renvoie un texte décrivant ce qui s'est passé."""
+    try:
+        if type_ == "mute":
+            await membre.timeout(discord.utils.utcnow() + datetime.timedelta(minutes=minutes), reason=raison)
+            texte = f"mute de {minutes} min"
+        elif type_ == "kick":
+            await membre.kick(reason=raison)
+            texte = "expulsion"
+        else:
+            await membre.ban(reason=raison)
+            texte = "ban"
+    except (discord.Forbidden, discord.HTTPException):
+        return f"⚠️ Sanction automatique ({type_}) impossible : permissions ou rôle insuffisant."
+    add_sanction(guild.id, membre.id, type_, guild.me.id, raison)
+    return f"{TYPES_SANCTION[type_][0]} Sanction automatique : {texte}"
+
+
+async def appliquer_warn(guild: discord.Guild, membre: discord.Member, par_id: int, raison: str):
+    """Ajoute un warn, prévient le membre en MP, applique le palier éventuel et logue."""
+    entry = add_sanction(guild.id, membre.id, "warn", par_id, raison)
+    nb = len(warns_actifs(guild.id, membre.id))
+
+    try:  # MP avant une éventuelle expulsion/ban
+        await membre.send(embed=discord.Embed(
+            title=f"⚠️ Avertissement sur {guild.name}",
+            description=f"**Raison :** {raison}\nTu as **{nb}** avertissement{'s' if nb > 1 else ''} actif{'s' if nb > 1 else ''}.",
+            color=discord.Color.orange()
+        ))
+    except (discord.Forbidden, discord.HTTPException):
+        pass  # MP fermés
+
+    action = None
+    for seuil, type_, minutes in WARN_PALIERS:
+        if nb == seuil:
+            action = await _sanction_auto(guild, membre, type_, minutes, f"{nb} avertissements atteints")
+
+    log_embed = discord.Embed(
+        title=f"⚠️ Avertissement #{entry['id']}",
+        description=f"{membre.mention} (`{membre.name}`) averti par <@{par_id}>.\n**Raison :** {raison}",
+        color=discord.Color.orange(), timestamp=discord.utils.utcnow()
+    )
+    log_embed.add_field(name="Total actif", value=str(nb), inline=True)
+    if action:
+        log_embed.add_field(name="Action", value=action, inline=False)
+    log_embed.set_footer(text=f"ID : {membre.id}")
+    await send_log(guild, log_embed)
+    return entry, nb, action
+
+
+# ───────────────────────── /warn, /warns, /unwarn, /clear-warns ─────────────────────────
+def _peut_sanctionner(interaction: discord.Interaction, membre: discord.Member):
+    """Renvoie un message d'erreur ou None."""
+    if membre.bot:
+        return "Tu ne peux pas sanctionner un bot."
+    if membre.id == interaction.user.id:
+        return "Tu ne peux pas te sanctionner toi-même."
+    if interaction.user.id != interaction.guild.owner_id and membre.top_role >= interaction.user.top_role:
+        return "Tu ne peux pas sanctionner ce membre (rôle supérieur ou égal au tien)."
+    return None
+
+
+@tree.command(name="warn", description="Donne un avertissement à un membre")
+@app_commands.describe(membre="Le membre à avertir", raison="La raison de l'avertissement")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(moderate_members=True)
+async def warn(interaction: discord.Interaction, membre: discord.Member, raison: app_commands.Range[str, 1, 500]):
+    erreur = _peut_sanctionner(interaction, membre)
+    if erreur:
+        await interaction.response.send_message(f"❌ {erreur}", ephemeral=True)
+        return
+    await interaction.response.defer()
+    entry, nb, action = await appliquer_warn(interaction.guild, membre, interaction.user.id, raison)
+    embed = discord.Embed(
+        title=f"⚠️ Avertissement #{entry['id']}",
+        description=f"{membre.mention} a reçu un avertissement.\n**Raison :** {raison}",
+        color=discord.Color.orange(), timestamp=discord.utils.utcnow()
+    )
+    embed.add_field(name="Avertissements actifs", value=str(nb), inline=True)
+    if action:
+        embed.add_field(name="Action", value=action, inline=False)
+    embed.set_footer(text=f"Par {interaction.user.display_name}")
+    await interaction.followup.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+
+@tree.command(name="warns", description="Affiche les avertissements actifs d'un membre")
+@app_commands.describe(membre="Le membre à consulter")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(moderate_members=True)
+async def warns(interaction: discord.Interaction, membre: discord.Member):
+    liste = warns_actifs(interaction.guild.id, membre.id)
+    embed = discord.Embed(title=f"⚠️ Avertissements de {membre.display_name}", color=discord.Color.orange())
+    embed.set_thumbnail(url=membre.display_avatar.url)
+    if not liste:
+        embed.description = "Aucun avertissement actif. ✅"
+    else:
+        lignes = [f"`#{w['id']}` <t:{int(w['ts'])}:d> par <@{w['par']}>\n┗ {w['raison'][:200]}" for w in liste[-15:]]
+        embed.description = "\n".join(lignes)
+        embed.set_footer(text=f"{len(liste)} avertissement(s) actif(s)")
+    await interaction.response.send_message(embed=embed, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+@tree.command(name="unwarn", description="Retire un avertissement précis (par son numéro)")
+@app_commands.describe(numero="Le numéro de l'avertissement (visible dans /warns)")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(moderate_members=True)
+async def unwarn(interaction: discord.Interaction, numero: int):
+    for s in sanctions.get(str(interaction.guild.id), []):
+        if s["id"] == numero and s["type"] == "warn":
+            if not s.get("actif"):
+                await interaction.response.send_message("❌ Cet avertissement est déjà retiré.", ephemeral=True)
+                return
+            s["actif"] = False
+            _write_json(SANCTIONS_FILE, sanctions)
+            await interaction.response.send_message(f"✅ Avertissement **#{numero}** retiré.", ephemeral=True)
+            await send_log(interaction.guild, discord.Embed(
+                title="✅ Avertissement retiré",
+                description=f"#{numero} de <@{s['user']}> retiré par {interaction.user.mention}.",
+                color=discord.Color.green(), timestamp=discord.utils.utcnow()))
+            return
+    await interaction.response.send_message("❌ Avertissement introuvable.", ephemeral=True)
+
+
+@tree.command(name="clear-warns", description="Retire tous les avertissements actifs d'un membre")
+@app_commands.describe(membre="Le membre")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(administrator=True)
+async def clear_warns(interaction: discord.Interaction, membre: discord.Member):
+    liste = warns_actifs(interaction.guild.id, membre.id)
+    for w in liste:
+        w["actif"] = False
+    if liste:
+        _write_json(SANCTIONS_FILE, sanctions)
+    await interaction.response.send_message(f"✅ **{len(liste)}** avertissement(s) retiré(s) pour {membre.mention}.",
+                                            ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+# ───────────────────────── /historique ─────────────────────────
+@tree.command(name="historique", description="Affiche l'historique des sanctions d'un utilisateur")
+@app_commands.describe(utilisateur="L'utilisateur (même s'il a quitté le serveur)")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(moderate_members=True)
+async def historique(interaction: discord.Interaction, utilisateur: discord.User):
+    rows = [s for s in sanctions.get(str(interaction.guild.id), []) if s["user"] == utilisateur.id]
+    embed = discord.Embed(title=f"📜 Historique de {utilisateur.name}", color=discord.Color.blurple(),
+                          timestamp=discord.utils.utcnow())
+    embed.set_thumbnail(url=utilisateur.display_avatar.url)
+    if not rows:
+        embed.description = "Aucune sanction enregistrée. ✅"
+    else:
+        resume = " · ".join(f"{ico} {sum(1 for s in rows if s['type'] == t)}"
+                            for t, (ico, _) in TYPES_SANCTION.items() if any(s["type"] == t for s in rows))
+        lignes = []
+        for s in reversed(rows[-15:]):
+            ico, nom = TYPES_SANCTION.get(s["type"], ("•", s["type"]))
+            annule = " *(retiré)*" if s["type"] == "warn" and not s.get("actif") else ""
+            lignes.append(f"{ico} **{nom}** `#{s['id']}` <t:{int(s['ts'])}:d> par <@{s['par']}>{annule}\n┗ {s['raison'][:150]}")
+        embed.description = f"{resume}\n\n" + "\n".join(lignes)
+        if len(rows) > 15:
+            embed.set_footer(text=f"15 dernières sanctions sur {len(rows)}")
+    await interaction.response.send_message(embed=embed, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+# ───────────────────────── /ban-id ─────────────────────────
+@tree.command(name="ban-id", description="Bannit un utilisateur par son ID (même s'il n'est pas/plus sur le serveur)")
+@app_commands.describe(identifiant="L'ID Discord de l'utilisateur", raison="La raison du ban",
+                       supprimer_messages="Supprimer ses messages des X derniers jours (0 à 7)")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(ban_members=True)
+async def ban_id(interaction: discord.Interaction, identifiant: str, raison: str = "Aucune raison fournie",
+                 supprimer_messages: app_commands.Range[int, 0, 7] = 0):
+    guild = interaction.guild
+    if not identifiant.strip().isdigit():
+        await interaction.response.send_message("❌ L'ID doit être un nombre (clic droit sur l'utilisateur → Copier l'identifiant).", ephemeral=True)
+        return
+    uid = int(identifiant.strip())
+    if uid in (interaction.user.id, bot.user.id, guild.owner_id):
+        await interaction.response.send_message("❌ Tu ne peux pas bannir cet utilisateur.", ephemeral=True)
+        return
+    membre = guild.get_member(uid)
+    if membre and interaction.user.id != guild.owner_id and membre.top_role >= interaction.user.top_role:
+        await interaction.response.send_message("❌ Tu ne peux pas bannir ce membre (rôle supérieur ou égal).", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    try:
+        user = await bot.fetch_user(uid)
+    except discord.NotFound:
+        await interaction.followup.send("❌ Aucun utilisateur Discord avec cet ID.", ephemeral=True)
+        return
+    try:
+        await guild.fetch_ban(user)
+        await interaction.followup.send(f"❌ **{user.name}** est déjà banni.", ephemeral=True)
+        return
+    except discord.NotFound:
+        pass  # pas banni : on continue
+    try:
+        await guild.ban(user, reason=f"{raison} (par {interaction.user})",
+                        delete_message_seconds=supprimer_messages * 86400)
+    except discord.Forbidden:
+        await interaction.followup.send("❌ Je ne peux pas bannir cet utilisateur (permission ou hiérarchie des rôles).", ephemeral=True)
+        return
+
+    add_sanction(guild.id, uid, "ban", interaction.user.id, raison)
+    await interaction.followup.send(f"✅ **{user.name}** (`{uid}`) a été banni. Raison : {raison}", ephemeral=True)
+    log_embed = discord.Embed(
+        title="🔨 Membre banni (par ID)",
+        description=f"**{user.name}** banni par {interaction.user.mention}.\n**Raison :** {raison}",
+        color=discord.Color.dark_red(), timestamp=discord.utils.utcnow()
+    )
+    log_embed.set_footer(text=f"ID : {uid}")
+    await send_log(guild, log_embed)
+
+
+# ═══════════════════════════ AUTOMOD : anti-liens + anti-spam ═══════════════════════════
+URL_RE = re.compile(r"(?:https?://|www\.)([^\s/<>]+)", re.I)
+INVITE_RE = re.compile(r"(?:discord\.gg|discord(?:app)?\.com/invite)/[\w-]+", re.I)
+
+SPAM_MESSAGES, SPAM_SECONDS = 5, 6     # 5 messages en 6 s
+SPAM_DOUBLONS, DOUBLONS_SECONDS = 3, 20  # 3 messages identiques en 20 s
+SPAM_MENTIONS = 6                       # 6 mentions dans un seul message
+SPAM_TIMEOUT_MIN = 5                    # durée du mute automatique
+
+msg_history = {}       # (guild_id, user_id) -> deque[(timestamp, contenu)]
+_automod_cache = {}    # guild_id -> config automod (évite de relire le disque à chaque message)
+
+
+def get_automod(gid: str) -> dict:
+    if gid not in _automod_cache:
+        _automod_cache[gid] = dict(get_guild_config(gid).get("automod", {}))
+    return _automod_cache[gid]
+
+
+def _automod_exempt(membre: discord.Member) -> bool:
+    perms = membre.guild_permissions
+    return perms.administrator or perms.manage_messages
+
+
+def _lien_interdit(texte: str, auto: dict) -> bool:
+    mode = auto.get("liens", "off")
+    if mode == "off":
+        return False
+    if INVITE_RE.search(texte):
+        return True
+    if mode == "tous":
+        autorises = [d.lower() for d in auto.get("domaines", [])]
+        for hote in URL_RE.findall(texte):
+            hote = hote.lower().split(":")[0]
+            if not any(hote == d or hote.endswith("." + d) for d in autorises):
+                return True
+    return False
+
+
+def _detecter_spam(message: discord.Message):
+    if len(msg_history) > 5000:
+        msg_history.clear()
+    now = time.time()
+    contenu = message.content.strip().lower()
+    h = msg_history.setdefault((message.guild.id, message.author.id), deque(maxlen=20))
+    h.append((now, contenu))
+    if len(message.mentions) + len(message.role_mentions) >= SPAM_MENTIONS:
+        return "Mentions en masse"
+    if sum(1 for t, _ in h if now - t <= SPAM_SECONDS) >= SPAM_MESSAGES:
+        return "Spam de messages"
+    if contenu and sum(1 for t, c in h if now - t <= DOUBLONS_SECONDS and c == contenu) >= SPAM_DOUBLONS:
+        return "Messages répétés"
+    return None
+
+
+async def _punir_automod(message: discord.Message, raison: str, minutes: int = 0):
+    membre, guild = message.author, message.guild
+    if minutes:
+        try:
+            await membre.timeout(discord.utils.utcnow() + datetime.timedelta(minutes=minutes), reason=f"AutoMod : {raison}")
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+    _, nb, _ = await appliquer_warn(guild, membre, bot.user.id, f"[AutoMod] {raison}")
+    try:
+        await message.channel.send(f"🛡️ {membre.mention} : **{raison}** (avertissement {nb})",
+                                   delete_after=8, allowed_mentions=discord.AllowedMentions(users=[membre]))
+    except discord.HTTPException:
+        pass
+
+
+@bot.listen("on_message")
+async def automod_on_message(message: discord.Message):
+    if message.guild is None or message.author.bot or not isinstance(message.author, discord.Member):
+        return
+    auto = get_automod(str(message.guild.id))
+    if not auto or _automod_exempt(message.author):
+        return
+
+    if _lien_interdit(message.content, auto):
+        try:
+            await message.delete()
+        except (discord.NotFound, discord.Forbidden):
+            pass
+        await _punir_automod(message, "Lien non autorisé")
+        return
+
+    if auto.get("spam"):
+        raison = _detecter_spam(message)
+        if raison:
+            msg_history.pop((message.guild.id, message.author.id), None)
+            try:  # supprime ses derniers messages
+                await message.channel.purge(
+                    limit=30,
+                    check=lambda m: m.author.id == message.author.id
+                    and (discord.utils.utcnow() - m.created_at).total_seconds() < 30)
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+            await _punir_automod(message, raison, minutes=SPAM_TIMEOUT_MIN)
+
+
+@tree.command(name="automod", description="Configure l'anti-liens et l'anti-spam")
+@app_commands.describe(
+    liens="Que faire des liens",
+    spam="Active ou désactive l'anti-spam",
+    domaine="Domaine autorisé à ajouter/retirer de la liste (ex: tenor.com) — utile avec « Tous les liens »"
+)
+@app_commands.choices(liens=[
+    app_commands.Choice(name="Désactivé", value="off"),
+    app_commands.Choice(name="Bloquer les invitations Discord", value="invitations"),
+    app_commands.Choice(name="Bloquer tous les liens", value="tous"),
+])
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(administrator=True)
+async def automod(interaction: discord.Interaction, liens: str = None, spam: bool = None, domaine: str = None):
+    gid = str(interaction.guild.id)
+    auto = dict(get_automod(gid))
+    note = ""
+    if liens:
+        auto["liens"] = liens
+    if spam is not None:
+        auto["spam"] = spam
+    if domaine:
+        d = re.sub(r"^https?://", "", domaine.strip().lower()).removeprefix("www.").split("/")[0]
+        autorises = auto.setdefault("domaines", [])
+        if d in autorises:
+            autorises.remove(d)
+            note = f"\n➖ `{d}` retiré de la liste des domaines autorisés."
+        else:
+            autorises.append(d)
+            note = f"\n➕ `{d}` ajouté à la liste des domaines autorisés."
+    set_guild_value(gid, "automod", auto)
+    _automod_cache[gid] = auto
+
+    noms = {"off": "❌ Désactivé", "invitations": "🔗 Invitations Discord bloquées", "tous": "🚫 Tous les liens bloqués"}
+    embed = discord.Embed(title="🛡️ AutoMod", color=discord.Color.blurple(), description=note.strip() or None)
+    embed.add_field(name="Anti-liens", value=noms[auto.get("liens", "off")], inline=False)
+    embed.add_field(name="Anti-spam", value="✅ Activé" if auto.get("spam") else "❌ Désactivé", inline=False)
+    embed.add_field(name="Domaines autorisés", value=", ".join(f"`{d}`" for d in auto.get("domaines", [])) or "Aucun", inline=False)
+    embed.set_footer(text=f"Exemptés : admins et membres avec « Gérer les messages » · Palier de warns : "
+                          + ", ".join(f"{n}→{t}" for n, t, _ in WARN_PALIERS))
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
 
 
 # ══════════════════════════════════════════
