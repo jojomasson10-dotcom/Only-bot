@@ -1898,15 +1898,17 @@ def _get_pending(guild_id: str, message_id: int):
     return None
 
 
-async def _finish_event_ping(guild: discord.Guild, guild_id: str, p: dict):
-    """Édite le message (au lieu de le supprimer) : plus de ping, plus de bouton."""
+async def _finish_event_ping(guild: discord.Guild, guild_id: str, p: dict, anticipe: bool = False) -> bool:
+    """Édite le message (au lieu de le supprimer) : plus de ping, plus de bouton.
+    anticipe=True : l'event est arrêté à la main avant l'heure prévue (/end-event).
+    Renvoie True si l'event a bien été retiré de la liste, False en cas d'erreur temporaire."""
     channel = guild.get_channel(p["channel_id"])
     if channel is None:
         _remove_pending(guild_id, p["message_id"])
-        return
+        return True
     fresh = _get_pending(guild_id, p["message_id"]) or p
     n = len(fresh.get("participants", []))
-    text = f"✅ **{p['name']}** terminé ({p['label']})"
+    text = f"✅ **{p['name']}** terminé" + (" plus tôt" if anticipe else "") + f" ({p['label']})"
     if n:
         text += f" · 👥 {n} participant{'s' if n > 1 else ''}"
     try:
@@ -1915,8 +1917,9 @@ async def _finish_event_ping(guild: discord.Guild, guild_id: str, p: dict):
     except (discord.NotFound, discord.Forbidden):
         pass  # message supprimé ou inaccessible : on abandonne
     except discord.HTTPException:
-        return  # erreur temporaire : on réessaiera au prochain tour
+        return False  # erreur temporaire : on réessaiera au prochain tour
     _remove_pending(guild_id, p["message_id"])
+    return True
 
 
 @tasks.loop(seconds=20)
@@ -2001,6 +2004,51 @@ async def event_ping_off(interaction: discord.Interaction):
     set_guild_value(gid, "event_ping_role", None)
     set_guild_value(gid, "event_ping_channel", None)
     await interaction.response.send_message("✅ Pings d'events désactivés.", ephemeral=True)
+
+
+async def _events_en_cours_autocomplete(interaction: discord.Interaction, current: str):
+    """Propose les events annoncés qui ne sont pas encore terminés."""
+    pending = get_guild_config(str(interaction.guild_id)).get("event_pending", [])
+    return [
+        app_commands.Choice(name=f"{p['name']} ({p['label']})"[:100], value=str(p["message_id"]))
+        for p in pending if current.lower() in p["name"].lower()
+    ][:25]
+
+
+@tree.command(name="end-event", description="Termine un event tout de suite (retire le ping et le bouton)")
+@app_commands.describe(event="L'event à terminer (facultatif s'il n'y en a qu'un seul en cours)")
+@app_commands.autocomplete(event=_events_en_cours_autocomplete)
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+async def end_event(interaction: discord.Interaction, event: str = None):
+    guild, gid = interaction.guild, str(interaction.guild.id)
+    pending = get_guild_config(gid).get("event_pending", [])
+    if not pending:
+        await interaction.response.send_message("❌ Aucun event en cours.", ephemeral=True)
+        return
+
+    if event:
+        p = next((p for p in pending if str(p["message_id"]) == event.strip()), None)
+        if p is None:
+            await interaction.response.send_message("❌ Event introuvable (déjà terminé ?).", ephemeral=True)
+            return
+    elif len(pending) == 1:
+        p = pending[0]
+    else:
+        liste = "\n".join(f"• **{p['name']}** ({p['label']})" for p in pending)
+        await interaction.response.send_message(
+            f"❌ Plusieurs events sont en cours, précise lequel :\n{liste}", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    if not await _finish_event_ping(guild, gid, p, anticipe=True):
+        await interaction.followup.send("⚠️ Discord a eu un souci, réessaie dans un instant.", ephemeral=True)
+        return
+    await interaction.followup.send(f"✅ **{p['name']}** ({p['label']}) terminé.", ephemeral=True)
+    await send_log(guild, discord.Embed(
+        title="🏁 Event terminé à la main",
+        description=f"**{p['name']}** ({p['label']}) arrêté par {interaction.user.mention}.",
+        color=discord.Color.orange(), timestamp=discord.utils.utcnow()))
 
 
 # ══════════════════════════════════════════
@@ -2701,7 +2749,7 @@ HELP_CATEGORIES = [
     ("⚠️ Avertissements", ["warn", "warns", "unwarn", "clear-warns", "historique", "automod"]),
     ("🎫 Tickets et vouches", ["ticket-panel", "set-ticket-category", "set-transcript-webhook",
                                "set-vouch-channel", "set-vouch-webhook"]),
-    ("🔔 Events", ["set-event-ping", "event-ping-off"]),
+    ("🔔 Events", ["set-event-ping", "event-ping-off", "end-event"]),
     ("⚙️ Configuration", ["config", "set-welcome", "set-goodbye", "set-logs", "embed", "bot-profil",
                           "backup-create", "backup-list"]),
 ]
