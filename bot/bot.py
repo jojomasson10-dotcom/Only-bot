@@ -386,6 +386,11 @@ async def on_member_remove(member):
     log_embed.set_footer(text=f"ID : {member.id}")
     await send_log(member.guild, log_embed)
 
+    try:
+        await _envoyer_dm_depart(member)
+    except Exception as e:  # un souci de MP ne doit jamais casser le reste
+        print(f"[DM départ] {e!r}")
+
 
 # ══════════════════════════════════════════
 #         LOGS — MESSAGES
@@ -2737,6 +2742,142 @@ async def bot_profil(interaction: discord.Interaction, nom: app_commands.Range[s
 
 
 # ══════════════════════════════════════════
+#         MESSAGES PRIVÉS : /send et MP de départ
+# ══════════════════════════════════════════
+# Un seul essai par MP : si Discord refuse (MP fermés, bloqué...), on le dit et on n'insiste pas.
+def _dm_embed(guild: discord.Guild, user, titre: str, message: str, couleur: discord.Color, image: str) -> discord.Embed:
+    """Joli embed pour un MP. {user}, {server} et {members} sont remplacés, \n = retour à la ligne."""
+    remplacements = {"{user}": user.name, "{server}": guild.name, "{members}": str(guild.member_count or "?")}
+
+    def remplir(texte: str) -> str:
+        texte = texte.replace("\\n", "\n")
+        for cle, valeur in remplacements.items():
+            texte = texte.replace(cle, valeur)
+        return texte
+
+    embed = discord.Embed(title=remplir(titre) if titre else None, description=remplir(message),
+                          color=couleur, timestamp=discord.utils.utcnow())
+    embed.set_footer(text=guild.name, icon_url=guild.icon.url if guild.icon else None)
+    if image:
+        embed.set_image(url=image)
+    return embed
+
+
+async def _envoyer_dm(user, embed: discord.Embed):
+    """Un seul essai. Renvoie None si c'est parti, sinon la raison de l'échec."""
+    try:
+        await user.send(embed=embed)
+    except discord.Forbidden:
+        return "ses MP sont fermés ou il a bloqué le bot"
+    except discord.HTTPException as e:
+        return f"Discord a refusé l'envoi (erreur {e.status})"
+    return None
+
+
+async def _envoyer_dm_depart(member: discord.Member):
+    if member.bot:
+        return
+    d = get_guild_config(str(member.guild.id)).get("dm_left")
+    if not d:
+        return
+    embed = _dm_embed(member.guild, member, d.get("titre"), d["message"],
+                      discord.Color(d.get("couleur", discord.Color.blurple().value)), d.get("image"))
+    erreur = await _envoyer_dm(member, embed)
+    if erreur:
+        await send_log(member.guild, discord.Embed(
+            title="⚠️ MP de départ non envoyé",
+            description=f"Je n'ai pas pu envoyer le MP à **{member.name}** (`{member.id}`) : {erreur}.",
+            color=discord.Color.orange(), timestamp=discord.utils.utcnow()))
+
+
+@tree.command(name="send", description="Envoie un MP à quelqu'un grâce à son ID Discord")
+@app_commands.describe(
+    utilisateur="L'ID Discord de la personne",
+    message="Le message. Tu peux écrire \\n pour un retour à la ligne",
+    titre="Titre de l'embed (optionnel)",
+    couleur="Couleur hex sans # (ex: ff0000)",
+    image="URL d'une image (optionnel)"
+)
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(administrator=True)
+async def send_dm(interaction: discord.Interaction, utilisateur: str, message: app_commands.Range[str, 1, 4000],
+                  titre: app_commands.Range[str, 1, 256] = None, couleur: str = None, image: str = None):
+    m = re.fullmatch(r"<@!?(\d+)>|(\d+)", utilisateur.strip())
+    if not m:
+        await interaction.response.send_message(
+            "❌ L'ID doit être un nombre (clic droit sur la personne → Copier l'identifiant).", ephemeral=True)
+        return
+    if image and not url_valide(image):
+        await interaction.response.send_message(URL_INVALIDE, ephemeral=True)
+        return
+    uid = int(m.group(1) or m.group(2))
+    try:
+        user = await bot.fetch_user(uid)
+    except discord.NotFound:
+        await interaction.response.send_message("❌ Aucun utilisateur Discord avec cet ID.", ephemeral=True)
+        return
+    if user.bot:
+        await interaction.response.send_message("❌ Je ne peux pas envoyer de MP à un bot.", ephemeral=True)
+        return
+
+    embed = _dm_embed(interaction.guild, user, titre, message,
+                      parse_couleur(couleur, discord.Color.blurple()), image.strip() if image else None)
+    erreur = await _envoyer_dm(user, embed)
+
+    if erreur:  # message visible dans le salon où la commande a été faite
+        await interaction.response.send_message(
+            f"❌ Je n'ai **pas réussi** à envoyer le message à **{user.name}** (`{uid}`) : {erreur}.\n"
+            f"Je n'ai pas réessayé.",
+            allowed_mentions=discord.AllowedMentions.none())
+    else:
+        await interaction.response.send_message(f"✅ Message envoyé à **{user.name}** !", ephemeral=True)
+
+    log_embed = discord.Embed(
+        title="💌 MP envoyé" if not erreur else "⚠️ MP non envoyé",
+        description=f"{interaction.user.mention} → **{user.name}** (`{uid}`)" + (f"\n**Échec :** {erreur}" if erreur else ""),
+        color=discord.Color.green() if not erreur else discord.Color.orange(), timestamp=discord.utils.utcnow())
+    log_embed.add_field(name="Message", value=message.replace("\\n", "\n")[:1000], inline=False)
+    await send_log(interaction.guild, log_embed)
+
+
+@tree.command(name="set-dmleft", description="Programme le MP envoyé automatiquement à quelqu'un qui quitte le serveur")
+@app_commands.describe(
+    message="Le MP. {user} = son pseudo, {server} = nom du serveur, \\n = retour à la ligne",
+    titre="Titre de l'embed",
+    couleur="Couleur hex sans # (ex: ff0000)",
+    image="URL d'une image (optionnel)",
+    desactiver="Coupe l'envoi automatique du MP de départ"
+)
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(administrator=True)
+async def set_dmleft(interaction: discord.Interaction, message: app_commands.Range[str, 1, 4000] = None,
+                     titre: app_commands.Range[str, 1, 256] = "👋 À bientôt !", couleur: str = None,
+                     image: str = None, desactiver: bool = False):
+    gid = str(interaction.guild.id)
+    if desactiver:
+        set_guild_value(gid, "dm_left", None)
+        await interaction.response.send_message("✅ MP de départ désactivé.", ephemeral=True)
+        return
+    if not message:
+        await interaction.response.send_message(
+            "❌ Écris le message à envoyer (ou utilise `desactiver` pour couper le MP de départ).", ephemeral=True)
+        return
+    if image and not url_valide(image):
+        await interaction.response.send_message(URL_INVALIDE, ephemeral=True)
+        return
+
+    couleur_finale = parse_couleur(couleur, discord.Color.blurple())
+    set_guild_value(gid, "dm_left", {
+        "titre": titre, "message": message, "couleur": couleur_finale.value,
+        "image": image.strip() if image else None,
+    })
+    apercu = _dm_embed(interaction.guild, interaction.user, titre, message, couleur_finale, image.strip() if image else None)
+    await interaction.response.send_message(
+        "✅ MP de départ programmé ! Voilà l'aperçu de ce que recevra chaque membre qui quitte :",
+        embed=apercu, ephemeral=True)
+
+
+# ══════════════════════════════════════════
 #              /help
 # ══════════════════════════════════════════
 # Les descriptions sont lues directement sur les commandes. Une commande slash absente
@@ -2750,6 +2891,7 @@ HELP_CATEGORIES = [
     ("🎫 Tickets et vouches", ["ticket-panel", "set-ticket-category", "set-transcript-webhook",
                                "set-vouch-channel", "set-vouch-webhook"]),
     ("🔔 Events", ["set-event-ping", "event-ping-off", "end-event"]),
+    ("💌 Messages privés", ["send", "set-dmleft"]),
     ("⚙️ Configuration", ["config", "set-welcome", "set-goodbye", "set-logs", "embed", "bot-profil",
                           "backup-create", "backup-list"]),
 ]
@@ -2810,7 +2952,7 @@ async def help_command(interaction: discord.Interaction):
 #   !rankup @membre raison:bravo       → ou par leur nom, dans n'importe quel ordre
 PREFIXE_REPONSE_SECONDES = 30  # une réponse « visible par toi seul » n'existe pas avec ! : on l'efface
 # Options de texte qui prennent toute la fin du message
-PREFIXE_TEXTE_LIBRE = {"raison", "description", "bio", "titre", "nom", "duree"}
+PREFIXE_TEXTE_LIBRE = {"raison", "description", "bio", "titre", "nom", "duree", "message"}
 # Commandes dont le message d'origine est supprimé (lien secret, ou pour ne pas fausser /clear)
 PREFIXE_SUPPRIMER = {"clear", "set-transcript-webhook", "set-vouch-webhook"}
 messages_non_logues = deque(maxlen=200)
