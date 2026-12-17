@@ -28,7 +28,10 @@ intents = discord.Intents.default()
 intents.members = True
 intents.message_content = True
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+# help_command=None : on remplace l'aide par défaut de discord.py par la nôtre
+# strip_after_prefix : « ! help » marche aussi bien que « !help »
+bot = commands.Bot(command_prefix="!", intents=intents, help_command=None,
+                   case_insensitive=True, strip_after_prefix=True)
 tree = bot.tree
 
 # Dossier de données. Sur Railway, il suffit d'attacher un Volume au service du bot :
@@ -389,7 +392,7 @@ async def on_member_remove(member):
 # ══════════════════════════════════════════
 @bot.event
 async def on_message_delete(message):
-    if message.author.bot:
+    if message.author.bot or message.id in messages_non_logues:
         return
     embed = discord.Embed(
         title="🗑️ Message supprimé",
@@ -2683,6 +2686,273 @@ async def bot_profil(interaction: discord.Interaction, nom: app_commands.Range[s
         return
     await interaction.followup.send("✅ Profil du bot mis à jour sur ce serveur !", ephemeral=True)
 
+
+
+# ══════════════════════════════════════════
+#              /help
+# ══════════════════════════════════════════
+# Les descriptions sont lues directement sur les commandes. Une commande slash absente
+# de cette liste apparaît quand même, dans « Autres ».
+HELP_CATEGORIES = [
+    ("📊 Stats", ["help", "infos-member", "classement"]),
+    ("🎉 Giveaways", ["giveaway", "giveaway-fin", "giveaway-reroll"]),
+    ("📈 Effectif et grades", ["effectif", "rankup", "derank", "grade-ajouter", "grade-retirer"]),
+    ("🔨 Modération", ["clear", "kick", "ban", "ban-id", "unban", "mute", "unmute"]),
+    ("⚠️ Avertissements", ["warn", "warns", "unwarn", "clear-warns", "historique", "automod"]),
+    ("🎫 Tickets et vouches", ["ticket-panel", "set-ticket-category", "set-transcript-webhook",
+                               "set-vouch-channel", "set-vouch-webhook"]),
+    ("🔔 Events", ["set-event-ping", "event-ping-off"]),
+    ("⚙️ Configuration", ["config", "set-welcome", "set-goodbye", "set-logs", "embed", "bot-profil",
+                          "backup-create", "backup-list"]),
+]
+# Commandes avec « ! », ajoutées à la fin de leur catégorie
+HELP_PREFIXE = {
+    "🎫 Tickets et vouches": [
+        ("!close", "Ferme le ticket et envoie le transcript"),
+        ("!rename", "Renomme le salon actuel"),
+        ("!vouches", "Laisse un avis depuis ton ticket"),
+    ],
+}
+
+
+def _help_embed(guild: discord.Guild) -> discord.Embed:
+    commandes = {c.name: c for c in tree.get_commands(type=discord.AppCommandType.chat_input)}
+    for c in tree.get_commands(guild=guild, type=discord.AppCommandType.chat_input):
+        commandes.setdefault(c.name, c)  # copies faites par !sync
+    prefixe = [c for lignes in HELP_PREFIXE.values() for c in lignes]
+
+    embed = discord.Embed(
+        title=f"🤖 {guild.me.display_name}",
+        description=(f"Voici la liste de mes **{len(commandes) + len(prefixe)}** commandes.\n"
+                     "Toutes les commandes `/` marchent aussi avec `!` (ex : `!classement`)."),
+        color=discord.Color.blurple()
+    )
+    embed.set_thumbnail(url=guild.me.display_avatar.url)
+
+    classees = {nom for _, noms in HELP_CATEGORIES for nom in noms}
+    autres = sorted(nom for nom in commandes if nom not in classees)
+    for titre, noms in HELP_CATEGORIES + [("📦 Autres", autres)]:
+        lignes = [f"`/{nom}` {commandes[nom].description}" for nom in noms if nom in commandes]
+        lignes += [f"`{nom}` {desc}" for nom, desc in HELP_PREFIXE.get(titre, [])]
+        # Un champ est limité à 1024 caractères et un embed à 6000
+        texte = ""
+        for i, ligne in enumerate(lignes):
+            if len(texte) + len(ligne) > 980 or len(embed) + len(titre) + len(texte) + len(ligne) > 5900:
+                texte += f"… +{len(lignes) - i}"
+                break
+            texte += ligne + "\n"
+        if texte:
+            embed.add_field(name=titre, value=texte, inline=False)
+    embed.set_footer(text="Bot made by crpmzo", icon_url=guild.me.display_avatar.url)
+    return embed
+
+
+@tree.command(name="help", description="Affiche toutes les commandes du bot")
+@app_commands.guild_only()
+async def help_command(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=_help_embed(interaction.guild))
+
+
+# ══════════════════════════════════════════
+#   VERSION « ! » DE TOUTES LES COMMANDES SLASH
+# ══════════════════════════════════════════
+# Chaque commande / est aussi créée en version !, avec les mêmes permissions et le même code.
+#   !ban @membre raison libre          → les options se donnent dans l'ordre
+#   !embed "Mon titre" Ma description  → guillemets si un texte de plusieurs mots est suivi d'autre chose
+#   !rankup @membre raison:bravo       → ou par leur nom, dans n'importe quel ordre
+PREFIXE_REPONSE_SECONDES = 30  # une réponse « visible par toi seul » n'existe pas avec ! : on l'efface
+# Options de texte qui prennent toute la fin du message
+PREFIXE_TEXTE_LIBRE = {"raison", "description", "bio", "titre", "nom", "duree"}
+# Commandes dont le message d'origine est supprimé (lien secret, ou pour ne pas fausser /clear)
+PREFIXE_SUPPRIMER = {"clear", "set-transcript-webhook", "set-vouch-webhook"}
+messages_non_logues = deque(maxlen=200)
+
+OptionType = discord.AppCommandOptionType
+
+
+class ErreurSaisie(commands.CommandError):
+    """Option manquante ou invalide : on affiche le message et l'utilisation de la commande."""
+
+
+class InteractionPrefixe:
+    """Imite une interaction slash pour réutiliser le code des commandes tel quel."""
+
+    def __init__(self, ctx: commands.Context):
+        self.guild, self.channel, self.user = ctx.guild, ctx.channel, ctx.author
+        self.guild_id = ctx.guild.id
+        self.client = ctx.bot
+        self.permissions = ctx.channel.permissions_for(ctx.author)
+        self.app_permissions = ctx.channel.permissions_for(ctx.guild.me)
+        self.response = self.followup = self
+        self._repondu = False
+
+    def is_done(self) -> bool:
+        return self._repondu
+
+    async def defer(self, **_):
+        self._repondu = True
+
+    async def send_message(self, content=None, *, ephemeral=False, **kwargs):
+        self._repondu = True
+        kwargs.setdefault("allowed_mentions", discord.AllowedMentions.none())
+        if ephemeral:
+            kwargs.setdefault("delete_after", PREFIXE_REPONSE_SECONDES)
+        return await self.channel.send(content, **kwargs)
+
+    send = send_message
+
+
+def _utilisation(cmd: app_commands.Command) -> str:
+    options = [f"<{p.name}>" if p.required else f"[{p.name}]" for p in cmd.parameters]
+    return " ".join([f"!{cmd.name}"] + options)
+
+
+def _prendre_mot(texte: str):
+    """Renvoie (premier mot ou texte entre guillemets, reste)."""
+    m = re.match(r'"([^"]*)"\s*|(\S+)\s*', texte)
+    return (m.group(1) if m.group(1) is not None else m.group(2)), texte[m.end():]
+
+
+async def _convertir_option(ctx, inter, cmd, p, brut: str):
+    """Convertit le texte tapé en valeur. ErreurSaisie si c'est impossible."""
+    brut = brut.strip()
+    if p.choices:
+        for c in p.choices:
+            if brut.lower() in (str(c.value).lower(), c.name.lower()):
+                return c.value
+        raise ErreurSaisie(f"`{p.name}` doit être : " + ", ".join(f"`{c.value}`" for c in p.choices))
+
+    if p.type is OptionType.string:
+        if p.autocomplete and not brut.isdigit():  # nom au lieu d'un ID : on cherche comme la liste du /
+            trouves = await cmd._params[p.name].autocomplete(inter, brut)
+            if len(trouves) != 1:
+                raise ErreurSaisie(f"{'Plusieurs résultats' if trouves else 'Aucun résultat'} pour `{p.name}`, donne plutôt l'ID.")
+            return trouves[0].value
+        if (p.min_value and len(brut) < p.min_value) or (p.max_value and len(brut) > p.max_value):
+            raise ErreurSaisie(f"`{p.name}` doit faire entre {p.min_value or 0} et {p.max_value} caractères.")
+        return brut
+
+    if p.type is OptionType.integer:
+        if not re.fullmatch(r"-?\d{1,15}", brut):
+            raise ErreurSaisie(f"`{p.name}` doit être un nombre.")
+        n = int(brut)
+        if (p.min_value is not None and n < p.min_value) or (p.max_value is not None and n > p.max_value):
+            raise ErreurSaisie(f"`{p.name}` doit être entre {p.min_value} et {p.max_value}.")
+        return n
+
+    if p.type is OptionType.boolean:
+        if brut.lower() in ("oui", "on", "true", "vrai", "1"):
+            return True
+        if brut.lower() in ("non", "off", "false", "faux", "0"):
+            return False
+        raise ErreurSaisie(f"`{p.name}` doit être `oui` ou `non`.")
+
+    try:
+        if p.type is OptionType.user:
+            membre_requis = cmd.callback.__annotations__.get(p.name) is discord.Member
+            return await (commands.MemberConverter() if membre_requis else commands.UserConverter()).convert(ctx, brut)
+        if p.type is OptionType.role:
+            return await commands.RoleConverter().convert(ctx, brut)
+        salon = await commands.GuildChannelConverter().convert(ctx, brut)
+    except commands.BadArgument:
+        raise ErreurSaisie(f"`{p.name}` introuvable : `{brut[:80]}`. Mentionne-le ou donne son ID.")
+    if p.channel_types and salon.type not in p.channel_types:
+        raise ErreurSaisie(f"`{p.name}` n'est pas le bon type de salon.")
+    return salon
+
+
+async def _lire_options(ctx, inter, cmd, texte: str) -> dict:
+    texte = texte.replace("“", '"').replace("”", '"').strip()  # guillemets des téléphones
+    params, bruts = {p.name: p for p in cmd.parameters}, {}
+
+    # 1. Options données par leur nom (couleur:ff0000), hors guillemets
+    if params:
+        motif = re.compile(r"(?:^|(?<=\s))(" + "|".join(map(re.escape, params)) + r"):\s*", re.I)
+        marques = [m for m in motif.finditer(texte) if texte[:m.start()].count('"') % 2 == 0]
+        reste = texte[:marques[0].start()] if marques else texte
+        for m, suivante in zip(marques, marques[1:] + [None]):
+            valeur = texte[m.end():suivante.start() if suivante else len(texte)].strip()
+            if valeur.startswith('"') and valeur.count('"') > 1:
+                valeur, surplus = _prendre_mot(valeur)
+                reste += " " + surplus
+            if valeur:
+                bruts[m.group(1).lower()] = valeur
+        texte = reste.strip()
+
+    valeurs = {nom: await _convertir_option(ctx, inter, cmd, params[nom], brut) for nom, brut in bruts.items()}
+
+    # 2. Les autres, dans l'ordre
+    restants = [p for p in cmd.parameters if p.name not in valeurs]
+    for i, p in enumerate(restants):
+        if not texte:
+            break
+        suivants = restants[i + 1:]
+        tout = not suivants or (p.type is OptionType.string and p.name in PREFIXE_TEXTE_LIBRE and not any(q.required for q in suivants))
+        if tout and not texte.startswith('"'):
+            brut, suite = texte, ""
+        else:
+            brut, suite = _prendre_mot(texte)
+        try:
+            valeurs[p.name] = await _convertir_option(ctx, inter, cmd, p, brut)
+        except ErreurSaisie:
+            # Ex : « !mute @membre spam » → pas de durée, « spam » est la raison
+            passable = p.choices or p.type is OptionType.boolean or (
+                p.type is OptionType.integer and not re.match(r"-?\d", brut))
+            if p.required or not suivants or not passable:
+                raise
+            continue
+        texte = suite.strip()
+
+    if texte:
+        raise ErreurSaisie(f"Je n'ai pas compris : `{texte[:80]}`")
+    manquants = [p.name for p in cmd.parameters if p.required and p.name not in valeurs]
+    if manquants:
+        raise ErreurSaisie("Il manque : " + ", ".join(f"`{n}`" for n in manquants))
+    return valeurs
+
+
+async def _erreur_prefixe(ctx: commands.Context, error: commands.CommandError):
+    error = getattr(error, "original", error)
+    if isinstance(error, app_commands.MissingPermissions):
+        texte = "❌ Tu n'as pas la permission d'utiliser cette commande."
+    elif isinstance(error, commands.NoPrivateMessage):
+        texte = "❌ Cette commande ne marche que sur un serveur."
+    elif isinstance(error, ErreurSaisie):
+        texte = f"❌ {error}\nUtilisation : `{ctx.command.usage}`"
+    else:
+        texte = f"❌ Erreur : {error}"[:1900]
+        print(f"[Commande !] {error!r}")
+    try:
+        await ctx.send(texte, delete_after=PREFIXE_REPONSE_SECONDES, allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        pass
+
+
+def _creer_version_prefixe(cmd: app_commands.Command):
+    async def version_prefixe(ctx: commands.Context, *, options: str = ""):
+        if cmd.name in PREFIXE_SUPPRIMER:
+            messages_non_logues.append(ctx.message.id)
+            try:
+                await ctx.message.delete()
+            except discord.HTTPException:
+                pass
+        inter = InteractionPrefixe(ctx)
+        for check in cmd.checks:  # mêmes permissions que la version /
+            if not await discord.utils.maybe_coroutine(check, inter):
+                raise app_commands.CheckFailure("tu ne peux pas utiliser cette commande.")
+        valeurs = await _lire_options(ctx, inter, cmd, options)
+        await cmd.callback(inter, **valeurs)
+
+    commande = commands.Command(version_prefixe, name=cmd.name, help=cmd.description,
+                                usage=_utilisation(cmd), checks=[commands.guild_only().predicate])
+    commande.error(_erreur_prefixe)
+    bot.add_command(commande)
+
+
+# À garder APRÈS toutes les commandes slash
+for _cmd in tree.get_commands(type=discord.AppCommandType.chat_input):
+    if bot.get_command(_cmd.name) is None:
+        _creer_version_prefixe(_cmd)
 
 
 # ══════════════════════════════════════════
