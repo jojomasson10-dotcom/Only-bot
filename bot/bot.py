@@ -19,6 +19,11 @@ from zoneinfo import ZoneInfo
 import aiohttp
 import requests
 
+try:
+    import psutil  # stats CPU / RAM de /statut
+except ImportError:
+    psutil = None
+
 # ══════════════════════════════════════════
 #              CONFIGURATION
 # ══════════════════════════════════════════
@@ -198,7 +203,9 @@ async def on_ready():
     await tree.sync()
     print(f"✅ Bot connecté en tant que {bot.user}")
     print(f"📡 Serveurs : {len(bot.guilds)}")
-    threading.Thread(target=_myzo_web_bridge_loop, daemon=True).start()
+    if not getattr(bot, "pont_myzo_lance", False):  # on_ready peut se répéter : un seul thread
+        bot.pont_myzo_lance = True
+        threading.Thread(target=_myzo_web_bridge_loop, daemon=True).start()
     if not event_ping_loop.is_running():
         event_ping_loop.start()
     if not stats_save_loop.is_running():
@@ -211,6 +218,8 @@ async def on_ready():
         effectif_a_jour.discard(guild.id)
     if not effectif_loop.is_running():
         effectif_loop.start()
+    if not mesure_loop.is_running():
+        mesure_loop.start()
     _seed_voice_sessions()
     ok, message = storage_status()
     print(f"{'💾' if ok else '⚠️'} {message}")
@@ -2878,6 +2887,115 @@ async def set_dmleft(interaction: discord.Interaction, message: app_commands.Ran
 
 
 # ══════════════════════════════════════════
+#              /statut (état du bot en direct)
+# ══════════════════════════════════════════
+DEMARRAGE = time.time()
+STATUT_INTERVALLE = 10       # secondes entre deux actualisations
+STATUT_DUREE = 5 * 60        # durée du « direct » (Discord limite à 15 min)
+
+_processus = psutil.Process() if psutil else None
+mesures = {}
+statut_taches = {}  # salon -> tâche d'actualisation (un seul direct par salon)
+
+
+def _mesurer():
+    """CPU mesuré depuis l'appel précédent (le tout premier vaut 0)."""
+    if psutil is None:
+        return
+    mesures["cpu_bot"] = _processus.cpu_percent()
+    mesures["cpu_machine"] = psutil.cpu_percent()
+
+
+@tasks.loop(seconds=5)
+async def mesure_loop():
+    _mesurer()
+
+
+def _taille(octets: float) -> str:
+    if octets >= 1024 ** 3:
+        return f"{octets / 1024 ** 3:.1f} Go"
+    return f"{octets / 1024 ** 2:.0f} Mo"
+
+
+def _statut_embed(en_direct: bool) -> discord.Embed:
+    latence = bot.latency * 1000
+    if not latence < 10_000:  # nan ou infini : connexion pas encore mesurée
+        latence_txt, couleur = "inconnue", discord.Color.orange()
+    else:
+        latence_txt = f"{latence:.0f} ms"
+        couleur = (discord.Color.green() if latence < 200
+                   else discord.Color.orange() if latence < 500 else discord.Color.red())
+
+    boucles = {
+        "Events": event_ping_loop, "Giveaways": giveaway_loop, "Effectif": effectif_loop,
+        "Stats": stats_save_loop, "Vocal": voice_tick_loop,
+    }
+    etats = " · ".join(f"{'🟢' if b.is_running() and not b.failed() else '🔴'} {nom}" for nom, b in boucles.items())
+    if any(not b.is_running() or b.failed() for b in boucles.values()):
+        couleur = discord.Color.red()
+
+    embed = discord.Embed(title="📡 Statut du bot", color=couleur, timestamp=discord.utils.utcnow())
+    embed.add_field(name="⏱️ En ligne depuis", value=f"{fmt_duration(time.time() - DEMARRAGE)}", inline=True)
+    embed.add_field(name="🏓 Latence Discord", value=latence_txt, inline=True)
+    embed.add_field(name="👥 Présence",
+                    value=f"{len(bot.guilds)} serveur(s) · {fmt_num(sum(g.member_count or 0 for g in bot.guilds))} membres",
+                    inline=True)
+
+    if psutil is None:
+        embed.add_field(name="🖥️ CPU / RAM", value="Module `psutil` non installé", inline=False)
+    else:
+        embed.add_field(
+            name="🤖 Le bot",
+            value=f"CPU : **{mesures.get('cpu_bot', 0):.1f} %**\nRAM : **{_taille(_processus.memory_info().rss)}**",
+            inline=True)
+        # Sur Railway, psutil voit tout le serveur hôte : ces chiffres n'auraient aucun sens
+        if not any(k.startswith("RAILWAY_") for k in os.environ):
+            ram = psutil.virtual_memory()
+            disque = psutil.disk_usage(os.path.abspath(DATA_DIR))
+            lignes = [
+                f"CPU : **{mesures.get('cpu_machine', 0):.0f} %**",
+                f"RAM : **{_taille(ram.total - ram.available)} / {_taille(ram.total)}** ({ram.percent:.0f} %)",
+                f"Disque : **{_taille(disque.used)} / {_taille(disque.total)}** ({disque.percent:.0f} %)",
+            ]
+            sondes = getattr(psutil, "sensors_temperatures", lambda: {})()
+            temperatures = [t.current for liste in sondes.values() for t in liste if t.current]
+            if temperatures:
+                lignes.append(f"Température : **{max(temperatures):.0f} °C**")
+            lignes.append(f"Allumée depuis : {fmt_duration(time.time() - psutil.boot_time())}")
+            embed.add_field(name="🖥️ La machine", value="\n".join(lignes), inline=True)
+
+    embed.add_field(name="⚙️ Tâches de fond", value=etats, inline=False)
+    ok, message = storage_status()
+    embed.add_field(name="💾 Sauvegarde", value=f"{'✅' if ok else '⚠️'} {message}", inline=False)
+    embed.set_footer(text=f"🔴 En direct, actualisé toutes les {STATUT_INTERVALLE} s" if en_direct
+                     else "Direct terminé, relance /statut")
+    return embed
+
+
+async def _actualiser_statut(message):
+    fin = time.time() + STATUT_DUREE
+    try:
+        while time.time() < fin:
+            await asyncio.sleep(STATUT_INTERVALLE)
+            await message.edit(embed=_statut_embed(time.time() < fin))
+    except discord.HTTPException:
+        pass  # message supprimé ou inaccessible : on arrête
+
+
+@tree.command(name="statut", description="Affiche en direct l'état du bot (CPU, RAM, latence...)")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(administrator=True)
+async def statut(interaction: discord.Interaction):
+    envoye = await interaction.response.send_message(embed=_statut_embed(True))
+    if isinstance(interaction, discord.Interaction):  # /statut
+        envoye = await interaction.original_response()
+    ancienne = statut_taches.get(interaction.channel.id)
+    if ancienne:
+        ancienne.cancel()
+    statut_taches[interaction.channel.id] = asyncio.create_task(_actualiser_statut(envoye))
+
+
+# ══════════════════════════════════════════
 #              /help
 # ══════════════════════════════════════════
 # Les descriptions sont lues directement sur les commandes. Une commande slash absente
@@ -2892,7 +3010,7 @@ HELP_CATEGORIES = [
                                "set-vouch-channel", "set-vouch-webhook"]),
     ("🔔 Events", ["set-event-ping", "event-ping-off", "end-event"]),
     ("💌 Messages privés", ["send", "set-dmleft"]),
-    ("⚙️ Configuration", ["config", "set-welcome", "set-goodbye", "set-logs", "embed", "bot-profil",
+    ("⚙️ Configuration", ["statut", "config", "set-welcome", "set-goodbye", "set-logs", "embed", "bot-profil",
                           "backup-create", "backup-list"]),
 ]
 # Commandes avec « ! », ajoutées à la fin de leur catégorie
